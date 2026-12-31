@@ -3,7 +3,7 @@
 """Signed folder tree, path queries and version selection."""
 
 from bisect import bisect_left
-from collections import defaultdict
+from collections import defaultdict, deque
 from functools import cached_property
 from itertools import islice
 from struct import pack
@@ -110,7 +110,48 @@ class Tree:
         return {b"offset": offset, b"children": page, b"file": self.leaves.get(path, self.empty_root),
                 b"more": max(0, len(children) - offset - len(page))}
 
+    def manifest_cursor(self, paths):
+        """Create a bounded cursor over the immutable, component-ordered snapshot."""
+        ordered = self._ordered_paths
+        requested = sorted(tuple(part for part in value.split(b"/") if part)
+                           for value in paths)
+        prefixes = []
+        for prefix in requested:
+            if not prefixes or prefix[:len(prefixes[-1])] != prefixes[-1]:
+                prefixes.append(prefix)
+        ranges = []
+        for prefix in prefixes:
+            start = bisect_left(ordered, prefix)
+            # Appending a zero byte to the final component is the immediate
+            # lexicographic boundary above all paths starting with this
+            # exact component (unlike a textual filename prefix).
+            end = (bisect_left(ordered, (*prefix[:-1], prefix[-1] + b"\0"))
+                   if prefix else len(ordered))
+            if end > start:
+                ranges.append((start, end))
+        return ManifestCursor(self, ranges)
+
     def query(self, paths):
-        requested = [tuple(part for part in value.split(b"/") if part) for value in paths]
-        return [entry for path, entry in sorted(self.entries.items())
-                if any(path[:len(prefix)] == prefix for prefix in requested)]
+        cursor = self.manifest_cursor(paths)
+        return cursor.page(cursor.remaining)
+
+
+class ManifestCursor:
+    """Retain ranges/cursors, never a second list of all matching records."""
+
+    def __init__(self, tree, ranges):
+        self.tree = tree
+        self.ranges = deque(ranges)
+        self.remaining = sum(end - start for start, end in ranges)
+
+    def page(self, limit):
+        count = min(limit, self.remaining)
+        result = []
+        while len(result) < count:
+            start, end = self.ranges.popleft()
+            stop = min(end, start + count - len(result))
+            result.extend(self.tree.entries[path] for path in self.tree._ordered_paths[start:stop])
+            if stop < end:
+                self.ranges.appendleft((stop, end))
+        self.remaining -= len(result)
+        return result

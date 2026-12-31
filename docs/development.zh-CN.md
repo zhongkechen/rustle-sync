@@ -20,7 +20,7 @@ brew install openssl@3
 bash packaging/macos/build-dmg.sh
 ```
 
-构建会生成 `dist/rustle-sync-<版本>-macos-arm64.dmg` 和 `.sha256` 校验文件。从源码构建 Linux 独立二进制请参见 [Linux 打包指南](../packaging/linux/README.md)。开发构建不是发布包；安装已发布版本参见[快速开始](../README.zh-CN.md#安装)。
+构建会生成 `dist/rustle-sync-<版本>-macos-arm64.dmg` 和 `.sha256` 校验文件。从源码构建 Linux 独立二进制请参见 [Linux 打包指南](../packaging/linux/README.md)。开发构建不是发布包；安装已发布版本参见[安装与运行模式](installation.zh-CN.md)。
 
 共用打包资源统一在仓库根目录的 [`resources/`](../resources/) 中维护：[`assets/`](../resources/assets/) 保存 Web 界面资源，[`sql/`](../resources/sql/) 保存唯一的 SQLite 建表脚本。Python 和 Rust 的源码目录通过符号链接引用这些资源，发布包各自包含所需文件；位于 [`packaging/containers/`](../packaging/containers/) 的容器构建直接从该目录复制。在 Windows 上从源码开发时，请启用 Git 的符号链接支持。
 
@@ -30,6 +30,68 @@ bash packaging/macos/build-dmg.sh
 | 发布、落盘和本地过滤 | [publish.py](../python/rustle_sync/publish.py)、[filesystem.py](../python/rustle_sync/filesystem.py)、[ignore.py](../python/rustle_sync/ignore.py) |
 | 守护进程、管理接口和界面 | [daemon.py](../python/rustle_sync/daemon.py)、[http_api.py](../python/rustle_sync/http_api.py)、[webui.py](../python/rustle_sync/webui.py) |
 | 本地状态和索引 | [store.py](../python/rustle_sync/store.py)、[index.py](../python/rustle_sync/index.py)、[sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
+
+## Windows 启动基础验证（仅开发）
+
+当前尚不支持 Windows 原生同步。作为
+[#110](https://github.com/zhongkechen/rustle-sync/issues/110) 的首个打包步骤，
+Windows x64 runner 在全新环境中构建并安装 Python wheel。使用 PowerShell 7
+和 Python 3.13 或 3.14（x64），在仓库根目录执行：
+
+```powershell
+./packaging/windows/test_python_wheel.ps1
+```
+
+即使 Git 将符号链接检出为普通文件，该脚本也会从 `resources/` 复制唯一的
+Web UI 资源、SQLite 建表脚本以及 TLS 参数。脚本在临时目录中构建 wheel，
+在源码目录之外安装，并验证可执行文件的版本、帮助、子命令发现、配置检查以及
+打包资源的完整字节内容。运行时操作在访问状态目录或启动网络监听之前明确拒绝执行。
+Windows 基础验证工作流不替代现有的 Linux/macOS 必需检查，也不发布版本。
+
+Windows MSVC Rust **配置检查基础版** 与 Unix 守护进程共用命令行参数定义及启动配置
+校验器。在 Windows x64 上安装 PowerShell 7、Python 3.13 和 rustup 后执行：
+
+```powershell
+./packaging/windows/test_rust_cli.ps1
+```
+
+脚本复制规范 Rust 前端资源、SQL 建表脚本、TLS 参数及测试向量，使用锁定依赖和
+`x86_64-pc-windows-msvc` 工具链构建及测试，验证源码包资源与 PE 架构，并在源码
+目录之外运行实际 Release 模式可执行文件。支持帮助、版本和启动配置检查；同步
+操作在读取状态、密钥或绑定端口前明确拒绝执行。此基础版本尚未链接 Unix 专属的
+OpenSSL/SQLite 后端，不能运行 Windows 原生同步。不会安装或发布正式版本。
+Windows 文件系统与网络操作、后端依赖和完整的原生互操作验证仍由
+[#109](https://github.com/zhongkechen/rustle-sync/issues/109) 跟进。
+
+### Windows 开发版 CLI ZIP（不是安装包或正式版本）
+
+作为 [#121](https://github.com/zhongkechen/rustle-sync/issues/121) 的初始打包验证，
+使用前述工作流实际生成的 MSVC 配置检查可执行文件，可在临时目录内构建和验证
+开发版独立 CLI ZIP：
+
+```powershell
+./packaging/windows/test_rust_cli.ps1 -ValidateDevelopmentZip
+```
+
+PR CI 自动执行此可选检查。它校验源码和可执行文件版本、AMD64 PE32+ 架构，并
+打包程序、MPL-2.0 许可证、开发版说明以及文件摘要清单。验证 SHA-256 校验文件、
+ZIP 文件集合与全部内容，并在全新目录中运行解压的可执行文件。对于相同的输入
+字节，ZIP 字节可重复，不代表 Rust 编译产物本身可重复。此基础版无需前端资源、
+SQL 建表脚本或 TLS 参数，这些规范资源仍在源码包中单独验证。任务清理阶段删除
+临时 ZIP；不会签名、安装、上传 GitHub、发布或修改 PATH。
+
+仅用于本地开发，可检查已构建的 MSVC 基础可执行文件，并将临时 ZIP 保存在新目录：
+
+```powershell
+python packaging/windows/cli_bootstrap_zip.py ./rustle-sync.exe ./development-output
+```
+
+可选的 `--tag vX.Y.Z --ref refs/tags/vX.Y.Z` 参数只校验预期标签与源码版本是否
+一致，不会发布任何版本。生成的压缩包始终标记为开发版；脚本拒绝在实际标签工作流
+中运行，也拒绝已启用同步功能的可执行文件。SHA-256 只能校验完整性，不是可信发布者
+签名。正式 Windows 版本仍需经验证的完整守护进程和 CLI、托盘应用与每用户安装包、
+可信 Authenticode 签名及时间戳、签名及最终校验和验证，以及干净 Windows 虚拟机的
+安装、同步、升级和卸载实测。WinGet 另行评估，须在首个直接下载版本行为验证之后。
 
 ## GitHub issue 和 PR 标签
 
@@ -51,9 +113,154 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 Python 测试不需要第三方同步客户端。请留意结果中是否有平台相关用例被跳过。
 
+### Windows 传输桥接和监听套接字基础
+
+Rust 的 uTP 和 Relay 内部字节流使用同一个桥接抽象。Unix 仍使用匿名套接字对。
+Windows 使用仅绑定 IPv4 回环地址的临时监听器（绑定前启用
+`SO_EXCLUSIVEADDRUSE`），只接受与仍保持打开的主动连接在内核报告的两端地址上
+完全匹配的连接，丢弃其他连接，限制建立连接的时间，并在返回套接字对之前关闭监听器。
+这不改变远端对端地址，也不将远端传输方式切换为 TCP。Python 已使用可移植的
+`socket.socketpair()` 接口，无需改变网络协议。
+
+Windows 上，两种实现的普通对等端及 Hub 监听器均使用独占 TCP、UDP 套接字。
+普通竞争绑定以及 WinSock 的 `SO_REUSEADDR` 均不能夺取已占用端口。
+明确请求双栈的 IPv6 通配地址在绑定前清除 `IPV6_V6ONLY`，启用失败时返回错误。
+显式地址保持原地址族；启用 IPv6 时，对等端的 IPv4 通配地址可尝试双栈，失败后退回原 IPv4
+通配地址。在 Windows 上禁用 IPv6 且指定 IPv6 通配地址时，TCP 和 UDP 均限制为 IPv6。
+Unix 保留原监听选项，LAN 组播及广播套接字仍使用独立复用策略。
+同一数字端口的 TCP 和 UDP 可以同时由对等端持有；uTP UDP 端口被占用时可退回同地址族的自动分配端口。
+Windows 上 Tracker 在发布前必须同时保留实际 TCP/UDP 端口（没有独立公布的 UDP 回退端口）。
+省略 `dht_port` 或指定实际 uTP 端口时，DHT 和 uTP 复用同一套接字；指定 0 或其他可用端口时使用独立套接字。
+uTP 在窗口关闭时通过平台桥接探测 EOF，不消费待处理的字节。
+
+发生端口冲突时，应核对实际占用进程、地址族以及 TCP/UDP 绑定（例如 Windows 的
+`Get-NetTCPConnection` 和 `Get-NetUDPEndpoint` 中的 `LocalPort`；不要终止不属于自己的进程）。
+双栈通配地址同时保留两个地址族；两个限定地址族的套接字可在相同数字端口共存。
+查看启动日志与 `/sync.conf`，不要把配置值或请求的 0 当成实际绑定端口。
+独立 DHT 端口不可用或两次 uTP 绑定均失败时，现有守护进程的失败策略存在差异
+（Rust 返回错误，Python 记录监听不可用）；原生启动/关闭的协调及失败策略一致仍属 #557 待办。
+
+在完整 Windows 后端可构建和运行之前，可以用临时的独立 manifest 在原生 Windows
+编译并执行**相同的生产 Rust 模块及单元测试**：
+
+```powershell
+cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --target x86_64-pc-windows-msvc
+python -m unittest discover -s python/tests -p test_socket_binding.py -v
+```
+
+[Windows 传输桥接检查](../.github/workflows/windows-ci.yml)运行这些单元测试，
+覆盖独占绑定、拒绝错误连接、建立连接的截止时间、非阻塞读取、大数据传输和半关闭。
+UDP 测试在同一通配监听套接字上使用真实的 IPv4、IPv6 回环数据报进行双向通信，通过克隆的句柄
+核对源端口不变，并测试显式地址族绑定；没有其他监听器作为回退，也不跳过任一地址族。
+两种语言的 TCP/UDP 绑定测试覆盖实际跨地址族端口竞争、限定地址族共存、回环数据、UDP 回退/复用/独立端口选择，
+以及没有活跃连接时释放并重新绑定监听器。Rust 还检查 Tracker 组合分配失败后释放其 TCP 套接字。
+这些是生产模块测试，不是运行中的 Windows 守护进程或已安装 Hub；#557 与 #116 仍须完成原生已安装客户端/Hub E2E、
+活跃连接关闭并重新绑定、公布端口和失败策略验收、网络接口与路由发现及网络变化。
+正常 Rust 测试集可在 Windows 运行后，即可直接通过该测试集执行这些用例。
+
+
+### Windows 已连接套接字等待
+
+两个实现均使用有截止时间的套接字等待，以及仅查询状态的 Relay 注册归属检查。
+Windows 后端使用 Winsock `WSAPoll`，而非 POSIX 文件描述符。就绪信号包括终止事件：
+实际拥有套接字的读取方仍通过正常 I/O 区分数据、半关闭和连接重置。Relay 注册查询
+不读取记录，也不改变共享套接字的模式或超时；不确定的查询结果不得作为替换仍在线
+注册的依据。Rust 的 uTP 桥接端在*已设为非阻塞*的单读取方端点上使用单字节
+MSG_PEEK，以免在拥塞窗口关闭时误将待发送数据判断为 FIN。Rust 标准 TLS 握手的
+等待使用统一的单调时钟截止时间；入站握手在空闲期间每隔至多 250 毫秒检查暂停或停止。
+
+[原生套接字等待检查](../.github/workflows/windows-ci.yml)使用真实套接字
+测试生产模块，覆盖截止时间、取消、未读数据、异常关闭、半关闭、反复连接/断开，
+以及受限缓冲区和慢速读取下的双向 2 MiB 数据传输。在原生 Windows 运行：
+
+```powershell
+cargo test --locked --manifest-path rust/platform-tests/socket-wait/Cargo.toml --target x86_64-pc-windows-msvc
+python -m unittest discover -s python/tests -p test_socket_wait.py -v
+```
+
+以上检查不会启动 Windows 守护进程或 Hub。#558 仍需两个已安装的后端及 Hub 通过
+共享 TCP、uTP、Tracker 和强制 Relay 测试（包含实际传输路径验证、停滞对端下的
+停止与资源清理）。Docker 子进程管道和监听端口绑定/公布策略由其他问题跟踪。
+
+### Direct CLI Docker 进程桥接基础
+
+Rust Direct CLI 的 `--docker-network` 中继通过同一私有字节流抽象连接 Docker
+子进程的标准输入输出。Python 也使用套接字对转发子进程管道，不再把管道句柄
+传给 Windows 上仅接受套接字的 `select()`。两者均保留内部网络检查、
+`ubuntu:24.04` 和 `--pull=never` 策略；普通 Direct CLI 命令无需 Docker。
+关闭桥接会关闭套接字、必要时终止并回收直接子进程，且限定转发线程的清理等待时间。
+Docker 引擎的容器清理以及外部后代进程继承的句柄属于独立生命周期问题。
+
+Windows 原生桥接工作流还会使用真实子进程验证两种实现的生产模块：
+超过 1 MiB 的二进制回显、标准输入半关闭、提前退出、输出未读时取消以及可执行文件缺失。
+Linux CLI 命令替身用例通过真实对端验证签名清单与二进制传输，但不代表真实 Docker 网络。
+完整 Windows 已安装客户端验收需要 Windows Docker CLI、Linux 容器引擎、本地中继镜像、
+内部桥接网络及隔离对端（参见 #234/#537）。子进程夹具和命令替身均不能证明 Windows 同步支持。
+
+### 同根选择性同步对账
+
+普通 A/B 会话分别记录两个方向的可用性：响应的 `prev_hash` 是该签名根下
+上次验证过的对端摘要，而非回显请求。即使对端省略未变的位图，本端可用性
+变化时仍反向上报。只缓存根、摘要、记录顺序及分片数完整校验的位图（每共享
+至多 64 个对端，每个最大 128 KiB）。仅含摘要的响应只能复用该对端同根的
+已验证位图，不能产生新计数；缺失或不支持的位图仍走原有签名清单回退。
+
+标准 B 只读选择性共享在签名根相同时，不再请求目录或文件清单；无未满足的
+本地下载需求时，不复制、重复应用历史签名记录。实际供片仍走原传输路径。
+新选择、并发目录根变化保留原安装及签名校验；仅当已对账的选择性共享的签名根、
+对端缓存摘要和本地可用性均未变化时才忽略重复通知，未知或变化的通知仍唤醒同步。
+标准 B 只读端未选择任何路径时，通过共享级元数据导入锁避免多个已认证会话同时
+重建同一新签名根的完整清单。锁忙时结束该轮状态交换并正常重试，不记录已完成对账；
+获取锁后复核此前的本地根，导入或失败时释放锁。已有选择及正常分片传输不受影响。
+此优化针对空闲重复分配与并发元数据峰值，不代表分配器保留页全部释放。
+其他共享类型保留既有对账路径；分配器与长时间空闲测量见 #517。
+
 ## 端到端测试
 
 管理文件列表使用原始字节路径标识文件并合并分片进度。JSON 的 `name` 和 `path` 字段中，每个无效 UTF-8 字节表示为 `\xNN`（小写十六进制）；有效 UTF-8 字符不变。索引文件名不允许反斜杠，因此这些显示名称互不冲突。文件 ID 仍根据原始字节路径计算哈希。该显示编码不改变网络路径。两种守护进程都按 ADR 0001，将选择和排除路径的完整本地相对路径字节持久化为 v1 目录配置中的小写十六进制，独立于显示名称。必需的凭据类型字段 `format` 区分新记录和仍以普通文件系统字符串存放路径的预发布记录。守护进程在验证现有注册后升级无格式字段的列表，不猜测文件名是否为十六进制。旧版 Python 存储卷中若含用代理转义表示的无效 UTF-8 选中路径，需先用新版 Python 启动并停止，再切换至 Rust，因为旧 JSON 可能含孤立代理码位。不要用旧开发版打开已升级的卷。回归测试覆盖原始字节和有效 Unicode 文件名同时存在时的选择下载、本地驱逐、准确持久化字节路径及重启。 真实对端测试覆盖有效 UTF-8 Unicode 文件名及看似十六进制的字面文件名；[Resilio 文件名编码说明](https://help.resilio.com/hc/en-us/articles/205450355-My-files-don-t-sync) 要求 UTF-8。独立的 Python 守护进程子进程夹具覆盖全部原始字节路径的目标端选择、驱逐、重启及由目标端发布精确字节的反向传输。协议夹具与真实对端互操作结果分开报告。
+
+**Windows 文件名策略基础（仅开发）。**
+
+[#111](https://github.com/zhongkechen/rustle-sync/issues/111) 的普通文件命名空间策略只接受
+可以在常规 Win32 路径中无损表示的 UTF-8 字节组件，不重写 Unicode 拼写。策略拒绝设备名
+（包括带扩展名的 DOS 设备名以及 COM/LPT 的上标数字）、备用数据流冒号、非法标点和控制字符、
+末尾空格或点，以及超过保守 NTFS 上限 255 个 UTF-16 代码单元（或显式指定的更小卷限制）的组件。
+该策略不将 Windows 限制施加到 Linux 或 macOS，也不更改协议名称或 Unicode 规范化规则。
+内部元数据的别名仍由目录实测的名称等价规则保护。Rust 和 Python 共同使用
+[`windows-names.json`](../resources/test-vectors/windows-names.json) 中的有效及无效协议字节向量。
+
+当 daemon 的卷行为选择 Windows 命名策略时，不可表示的普通文件会在路径 I/O 之前被隔离：
+保留原始字节和签名记录，允许更新为更新的已签名版本，远端已签名删除仅清除冲突而不删除本地别名。
+扫描不能因该不兼容名称推断删除；重启后从索引重建警告。测试在临时宿主文件系统目录中验证策略，
+不是 Windows 文件系统行为测试。Windows 原生支持仍需要基于文件句柄的目录遍历、卷和长度查询、
+每目录大小写敏感性查询、短名称与重解析点别名检查（#112），命名数据流的独立安全命名空间（#114），
+以及直接 CLI、迁移和离线解密的同等检查。不能以这些策略测试证明支持 NTFS 或 Windows peer。
+参见 Microsoft 的 [Win32 命名规则](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
+和 [路径长度限制](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation)。
+
+**Windows 服务端路径策略基础（仅开发）。** [#118](https://github.com/zhongkechen/rustle-sync/issues/118)
+构建在上述普通文件名组件策略之上。共享向量
+[`windows-server-paths.json`](../resources/test-vectors/windows-server-paths.json)
+覆盖盘符绝对路径（`C:\Reports`）、同时含服务器和共享名的 UNC 路径
+（`\\server\share\Reports`）、空格、Unicode 及 UTF-16 组件长度限制。
+词法解析允许正斜杠分隔符和末尾分隔符，但拒绝盘符相对路径（`C:Reports`）、
+根相对路径、不完整 UNC 路径、设备命名空间、显式扩展路径前缀、内部空组件、
+点路径段和无法表示的名称。显示辅助函数仅在确认普通路径的名称可表示时，
+才从原生规范化后的盘符或 UNC 路径中去除内部扩展前缀。这两个辅助函数均
+不能证明物理目录归属、大小写/短名称标识或重解析点安全性，仍需基于原生句柄
+的文件系统检查（#112/#113）。不能以词法测试证明原生 Windows/UNC 支持，
+也不能因此启用 Windows daemon。
+
+旧版目录操作对显式 Windows 输入和显示路径应用上述词法策略；服务端继续限制
+配置的目录根。添加共享的路径提示和重新连接对话框现在请求
+`/api/v2/client/suggestedfolderpath`，不再由浏览器拼接路径分隔符。
+默认目录缺失或不适用时提示为空。创建建议路径会避开已有目录；带 `existing: true`
+的重新连接建议只选择存在的普通子目录，且不与其他已挂载共享或 daemon 存储重叠。
+建议路径仅供参考，不会创建目录或授权文件系统操作；用户仍可明确选择其他已有目录。
+真实浏览器流程验证默认位置已被占用时
+返回不同建议路径、手动重新连接原目录，以及重启后数据保留。
+Windows 原生访问权限和容量指标、盘符选择、UNC 可用性、通过 junction 检测
+重叠目录、所有 REST/CLI/配置入口以及真实 NTFS/SMB I/O 仍是 #118 的后续工作。
 
 标准共享的 REST 注册和偏好更新使用相同的偏好解析规则：开关使用 JSON 布尔值，`transferpriority` 使用 0 到 4 的整数。发现相关的规范字段 `searchlan`、`searchdht`、`usetracker` 和 `relay` 优先于别名 `search_lan`、`use_dht`、`use_tracker` 和 `use_relay_server`。初始暂停的共享在恢复前不得扫描或同步。管理回归用例验证无效注册、偏好优先级、重启后的持久化，以及恢复后才收到完整文件。
 
@@ -75,6 +282,35 @@ CLI 批量发布用例核对完整目录和每个文件的内容。`test_cli_bul
 | 按功能选择被测端与对端组合 | [选择测试范围](#选择测试范围) |
 | 接入使用不同管理接口的客户端 | [外部适配器](#外部适配器) |
 | 核对功能的磁盘格式契约 | [验证本地存储](#验证本地存储) |
+
+### Windows 控制台关闭基础
+
+共享运行器明确区分正常关闭与进程崩溃。Linux 和 macOS 使用
+`SIGTERM`；Windows 启动独立的受控控制台进程组，并发送
+`CTRL_BREAK_EVENT`，因为 Windows 的 `Popen.terminate()` 和 `kill()`
+都会强制终止进程。管理接口关闭测试仍要求退出码为零，不能以强制终止
+代替正常关闭。Windows 端点若需要强制退出，运行器会报告该情况并使
+正常关闭检查失败。
+
+原生 **Windows shutdown primitives** CI 使用 CPython 3.13/3.14
+及 MSVC 编译的 Rust 控制台处理器夹具，验证真实子进程、监听端口、
+正常关闭完成标记和强制退出。它只验证处理器与运行器的进程生命周期；
+Windows 完整守护进程、启动器进程树管理、注销/关闭时限、磁盘指标及
+同步恢复尚未验收。普通 E2E 测试仍需要 Linux 或 macOS。
+
+### Windows 启动器所有权基础
+
+[packaging/windows](../packaging/windows) 中的原生启动器组件在独立的
+每用户状态目录内持有实例锁文件的独占句柄，不与守护进程的数据目录
+混用。它仅启动指定的可执行程序，并明确传递配置、状态目录及 IPv4
+回环管理端口；不会附加或停止独立启动的守护进程。端口已被占用时返回错误。
+只有 Windows TCP 表确认监听器属于其子进程后，才提供自定义 HTTP 或
+HTTPS URL；这不等于 HTTP/TLS 已可用。
+
+Windows CI 使用采用守护进程控制台处理器的一次性原生可执行程序，
+验证所有权、正常退出、端口与实例锁释放，而非安装或运行完整 Windows
+守护进程或托盘界面。配置解析、私有 ACL 配置、日志清理、HTTP/TLS
+就绪检测、托盘操作、登录启动、子进程树及注销/崩溃恢复仍待实现。
 
 ### 查找和运行用例
 
@@ -101,7 +337,15 @@ python3 -m unittest discover -s e2e/tests -v
 
 ### 选择测试范围
 
-矩阵有两个维度：**功能**（例如同步、高级共享、归档、恢复、元数据、设备关联、诊断）和**有序客户端组合**（`--target-adapter` 为被测实现，`--peer-adapter` 为配合测试的实现）。各档位是累加的能力筛选器，不代表某种实现或一套独立用例。公开 CI 在 Linux 上运行 Python 与 Rust 的四种组合，在 macOS 上只运行 Rust → Python 和 Python → Rust 两组；macOS 上仍运行各实现的测试并构建 DMG。拒绝非法卷等只操作目标端的测试不受对端选择影响。
+矩阵有两个维度：**功能**（例如同步、高级共享、归档、恢复、元数据、设备关联、诊断）和**有序客户端组合**（`--target-adapter` 为被测实现，`--peer-adapter` 为配合测试的实现）。各档位是累加的能力筛选器，不代表某种实现或一套独立用例。公开 CI 在 Linux 上运行 Python 与 Rust 的四种组合，在 macOS 上只运行 Rust → Python 和 Python → Rust 两组；macOS 上仍运行各实现的测试并构建 DMG。Windows #120 在两个原生运行时可用后同样仅运行这两个混合方向，不要求 Windows 上两种同实现端到端组合；原生模块测试仍独立运行。拒绝非法卷等只操作目标端的测试不受对端选择影响。
+
+Windows runner 基础检查实际内核端口租约（包括独立进程及异常退出）、IPv4/IPv6 TCP/UDP 动态端口范围、Chromium/Chrome/Edge 和 Node，并成功列出共享用例，不运行尚不支持的守护进程。两个真正安装的 x64 运行时可用后，在 PowerShell 中执行：
+
+```powershell
+python e2e/windows_mixed_run.py --rust-exe "C:\fixture\Rustle Rust\rustle-sync.exe" --python-venv "C:\fixture\Rustle Python" --report-dir "C:\fixture\mixed-results"
+```
+
+入口分别执行两个方向的完整档位并写出独立报告；任一方向失败或报告缺失均返回失败。不把仅供检查的可执行文件算作通过的端到端测试。POSIX 专用夹具仍需 Windows 原生等价测试才能关闭 #120。
 
 用例只按指定的档位、功能和名称筛选，不能因选择某个端点命令而被移除。不要用 `supported_peers` 或实现名称隐藏失败。只需要 target 的用例可以不启动 peer。已选用例需要的操作如果不受支持，该用例须失败并保留在报告中。
 
@@ -112,6 +356,10 @@ python3 -m unittest discover -s e2e/tests -v
 在 Linux 上，`test_lan_discovery_syncs_without_known_hosts` 使用 IPv4 广播（模式 2），`test_ipv4_multicast_lan_discovery_syncs_without_known_hosts` 使用 IPv4 组播（模式 1）。macOS 上原有 LAN 用例仍使用组播。两个用例均使用全新只读共享、IPv4 回环绑定和双方协商的 LAN 端口，不使用已知对端、DHT、Tracker 或 Relay。
 
 普通共享的出站连接保持正常轮询，直到经过认证且无变化的协调持续至少六秒，随后对同一联系地址的空闲间隔逐步延长至 6 秒、12 秒。连续发布中的单次无变化快照不足以进入退避。索引、选择、配置或对端状态通知变化，以及非空闲协调，都会重置安静期；失败重试仍独立处理。持续的入站会话保留自适应轮询，每隔至多 500 毫秒检查本地版本及通知提示。没有打开的隧道且远端未发送通知时，纯远端变化仍需等待下一次有界轮询（最多 12 秒加上调度与传输延迟）。近期经过认证的直连观察在空闲期间仍有效，防止误切换到中继；该路由宽限期与对端列表原有的五秒近期联系窗口分离，空闲对端在认证轮询间隙可能显示离线。共享测试测量 25 秒内完成的直连和出站中继隧道，并验证实际文件同步；保留原有中继升级为直连回归测试。高级共享和内部服务共享保持原轮询策略。
+
+Tracker、LAN 和 DHT 对已发现路由的周期性刷新不会重置其连接失败退避。新发现或重新出现的路由可以独立尝试，网络变化使旧的直连重试状态失效。同一共享中属于同一已知对端的出站候选路由不会同时启动多个直连拨号工作线程；独立的对端 ID 和匿名或手动配置的路由不会被全局抑制。中继回退保留独立的会话租约，认证仍须核对实际对端身份。共享 Tracker 回归用例在反复公告期间计数实际被拒绝的 TCP 连接，在认证前阻塞两条新公告的转发路由，要求只有一个活动拨号，随后解除阻塞并验证所选对端的文件完整送达。
+
+直连与中继分别记账：直连尝试失败后，从该次尝试完成时起按 2、4、8、16、32、64、128、256、300 秒退避，不因中继租约占用、延迟、失败或成功而重置。未实际拨号的跳过保留此前直连失败与空闲记录；只有直连实际协调成功才清除失败历史。中继使用独立的对端级租约、冷却时间及版本感知空闲轮询，不依赖直连是否可立即尝试。Rust 将两类工作线程纳入相同的出站并发限制。新发现的可达路由和网络变化仍可触发尝试。认证后的 `GET /api/v2/client/session` 中 `outbound_contacts` 聚合计数区分已完成的直连路由尝试（非单个 TCP SYN）、失败、协调成功及跳过，中继开始与符合回退条件但受租约/冷却/容量限制的延迟，以及新建的出站工作线程（Rust 联系工作线程、Python 并行 TCP 对端线程池）；不记录地址或对端身份，随会话统计一同重置。共享 v2 回归使用两条拒绝连接的环回路由及真实中继上的辅助对端，再通告有效直连地址，只断言被测端的拨号与接收文件完整内容。
 
 IPv6 回环 LAN 用例以两种启动顺序使用全新对端，要求观察到经过认证且在线的 IPv6 TCP 对端及完全一致的文件内容，不使用已知对端地址、DHT、Tracker 或 Relay。监听地址与 LAN 发现均绑定 `::1`，因此 IPv4 公告不能提供对端地址。两种实现均尝试组播；仅当显式选择回环接口时，无论组播发送成功与否，也尝试向 `::1` 单播。每次回环单播尝试分配临时 UDP 源端口，让多轮公告有机会到达复用发现端口的不同监听者。绑定失败时仍使用原套接字。公告内的 TCP 端口保持不变。发送成功不代表组播已送达，复用端口的单播套接字也可能只有一个监听者收到报文；任一对端均可发起经过认证的双向会话。详细日志分别报告组播加入或发送结果与回环单播回退，不据此宣称报文已送达或实现双向发现。用例将发现目的地址、IPv6 对端地址、连接方向和文件结果分开记录。对照运行保持相同的 `::1` 监听与共享设置，但把 LAN 发现绑定到 `127.0.0.1`，从而关闭 IPv6 LAN 套接字；该对照不得传输文件或建立经过认证的对端。Python 在 TCP 会话完成认证后立即记录出站对端，与入站会话及 Rust 对端列表一致，因此传输完成后即可同时看到该 IPv6 联系人。
 
@@ -262,6 +510,9 @@ Rustle 所有者仍发送签名拒绝，包括兼容应答格式。签名应答�
 
 ## 对比大型已签名历史的导入性能
 
+用同一个 Rust release 可执行文件、不同的实际对端及导入后的空闲采样比较 glibc 和
+jemalloc，参见[分配器内存保留基准](../benchmarks/allocator.zh-CN.md)。
+
 这个按需基准使用回环网络和临时文件，先由真实发送端创建并删除文件，再让启用选择性同步及占位符的空接收端导入。使用 release 构建，前后两轮保持发送端和文件系统相同：
 
 ```sh
@@ -276,6 +527,8 @@ python3 benchmarks/measure_tombstone_import.py --sender /absolute/path/to/sender
 Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时，每批最多处理 128 条候选记录，
 批次之间释放目录索引锁。占位符在一轮接收更新后集中校对，不逐条重扫。
 
+
+停机签名历史的清单服务分页游标单独评估见[基准与实测结果](../benchmarks/tombstone_manifest.zh-CN.md)。
 
 ## 验证本地存储
 
@@ -377,13 +630,13 @@ push 工作流保留路径过滤，发布检查独立于 PR 的测试选择。�
 | GitHub Release | 附加经过验证的 Linux 二进制包、Apple Silicon DMG 和校验文件 | 附加经过验证的 Linux 二进制包、Apple Silicon DMG 和校验文件 |
 | Homebrew tap | 在 macOS 和 Linux 完成验证后，通过 `homebrew-tap` 环境自动提出 tap 更新 PR | 跳过 |
 
-Alpha 阶段仍以 Linux 上的 Rust 部署为重点；预发布安装包不代表稳定版本兼容承诺。已有的 GHCR master 镜像构建不受发布检查影响。
+实验性功能和预发布安装包不代表稳定版本兼容承诺。已有的 GHCR master 镜像构建不受发布检查影响。
 
 发布前可在本地验证拟发布版本，不创建标签或上传：
 
 ```bash
 python3 packaging/check_release_version.py
-python3 packaging/check_release_version.py --tag v0.5.0-alpha.2 --ref refs/tags/v0.5.0-alpha.2 --prerelease true
+python3 packaging/check_release_version.py --tag v0.6.1 --ref refs/tags/v0.6.1 --prerelease false
 python3 -m unittest discover -s e2e/tests -p test_release_version.py
 ```
 
@@ -404,5 +657,9 @@ python3 -m unittest discover -s e2e/tests -p test_release_version.py
 普通 CI 的默认调度模式为 `auto`。自动选择需要创建仅限当前仓库、权限为 **Administration: Read-only** 的细粒度 token，将其保存为仓库 Actions secret `MACOS_RUNNER_READ_TOKEN`。Ubuntu 选择任务仅用它读取 runner 列表，不把凭据传给 Mac。没有凭据、读取列表失败、runner 离线或繁忙、或找不到匹配的 Apple Silicon runner 时，选择 `macos-15`。空闲自建 runner 必须具有默认标签 `self-hosted`、`macOS` 和 `ARM64`。可选设置仓库变量 `MACOS_RUNNER_LABEL` 来指定额外标签，例如 `rustle-macos`。设置 `MACOS_RUNNER_MODE=hosted` 可关闭自建调度；设置 `MACOS_RUNNER_MODE=self-hosted` 可不使用查询凭据而显式选择隔离 Mac（离线或繁忙时可能排队）。自动选择只是某一时刻的快照，不是预留；其他工作流可能抢先占用 runner。必要时切换到 hosted 模式重跑，取消或失败的测试绝不会被算作成功。
 
 仅使用可清理或隔离的 Mac/VM，不保留个人数据、长期凭据、敏感内网访问权限或签名密钥；公开仓库的工作流可能尝试使用已注册的自建 runner。选择器中的仓库所有者、同仓库及事件检查属于纵深防御，而非对恶意工作流变更的隔离边界。GitHub [建议仅为私有仓库使用自建 runner](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)。当前工作流中外部 fork PR 走 GitHub 托管 runner。预装 Xcode Command Line Tools、Homebrew 的 OpenSSL 3、Rust stable 和 rustfmt、Python 3.13（`brew install python@3.13`）、Node 和 Chrome 或 Chromium。自建 E2E 使用 runner 用户 PATH 或 Homebrew 中的 Python 3.13，缺少时安装对应 Homebrew formula，并为 launchd 服务补充标准 Apple Silicon Homebrew 和 rustup 路径，创建任务独立的 venv。仅 GitHub 托管机器运行 `actions/setup-python`；不要在自建 Mac 上创建 `/Users/runner` 或修改其权限。确保 runner 用户的临时目录可写并使用一次性测试数据。仅 GitHub 托管的 macOS E2E 和 DMG 任务使用远程 Rust cache action。自建任务复用本地持久化 Cargo registry，跳过远程缓存恢复和保存，避免任务结束时缓存上传超时；编译、测试和产物验证仍为必需。
+
+跨主机互操作、已安装 DMG 和最低 macOS 支持版本的实机验收请使用 [macOS / Linux 手工清单](macos-linux-acceptance.zh-CN.md)。同主机 CI 不能替代这些测试结果。
+
+Windows 已发布客户端互操作的可重复**手工**验收矩阵（不是通过报告）见 [Windows 互操作验收清单](windows-released-client-acceptance.zh-CN.md)。
 
 [返回文档目录](../README.zh-CN.md#更多详细文档)

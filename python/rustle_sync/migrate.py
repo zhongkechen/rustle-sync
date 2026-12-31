@@ -6,7 +6,6 @@ from collections import Counter
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 import errno
-import json
 import os
 from pathlib import Path
 import re
@@ -17,7 +16,8 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .codec import decode, encode, sha
-from .daemon import CONFIG_COMMENT, host_list
+from .daemon import host_list
+from .startup_config import read_config
 from .decrypt import _has_table, _index_fields, _index_main, _read_database
 from .encrypted import crypt_piece, decrypt_epieces, decrypt_manifest_main, encrypt_manifest_main, encrypted_meta_hash
 from .filesystem import destination, open_source, safe_path, safe_symlink_target
@@ -365,7 +365,7 @@ def migrate_state(source, output, *, maps=(), configuration=None, dry_run=False)
     settings = _state(source, "settings.dat", optional=True)
     boot = {}
     if configuration is not None:
-        boot = json.loads(CONFIG_COMMENT.sub(lambda match: match[1] or " ", Path(configuration).read_text()))
+        boot = read_config(Path(configuration))
         if not isinstance(boot, dict):
             raise ValueError("Expected a startup JSON configuration object")
     boot_shares = {item["dir"]: item for item in boot.get("shared_folders", [])}

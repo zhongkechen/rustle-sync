@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::io;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
-use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -188,7 +187,7 @@ struct Session {
 
 impl Session {
     fn alive(&self) -> bool {
-        connection_alive(&self.probe)
+        !self.output.is_closed() && crate::socket_wait::connection_alive(&self.probe)
     }
 }
 
@@ -279,16 +278,6 @@ impl Relay {
             }
         }
     }
-}
-
-fn connection_alive(socket: &TcpStream) -> bool {
-    let mut pollfd = libc::pollfd {
-        fd: socket.as_raw_fd(),
-        events: libc::POLLHUP | libc::POLLERR,
-        revents: 0,
-    };
-    let ready = unsafe { libc::poll(&mut pollfd, 1, 0) };
-    ready >= 0 && pollfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0
 }
 
 /// An idle registered socket stays compatible with peers that do not send

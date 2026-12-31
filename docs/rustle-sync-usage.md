@@ -4,22 +4,24 @@ English | [简体中文](rustle-sync-usage.zh-CN.md)
 
 Open the Web UI at `http://127.0.0.1:8888/gui/` on the machine where the daemon runs. If you configured remote management, use the [address or SSH tunnel from the deployment guide](rustle-sync-daemon.md#choose-how-peers-connect). The local path you choose in the UI is on the **daemon's machine**, not necessarily the computer running your browser.
 
+The Web UI supports 10 languages (English, Simplified Chinese, Traditional Chinese, Spanish, French, German, Portuguese, Italian, Japanese, and Korean). It follows your browser language by default, and you can switch languages from the selector in the top bar.
+
 ## Create or join a share
 
-1. On the first node, select **Add folder → Create**. New shares default to D/E/F: use D for read/write, E for read-only, and F only for a ciphertext replica. Select G/H (v4) or A/B (v2) explicitly if needed. M identity keys are created only in the linked-device workflow, not from this form. Enter an absolute local path. Use an empty directory for the first test, and uncheck **Allow a non-empty directory** unless you intentionally want to share existing files.
-2. Open the new share's **Keys and settings**. Give the other node a **read-only key** if it only needs to receive. Use a read/write key only if that node should also be able to publish changes and deletions. If you set up a [share-link landing page](rustle-sync-hub.md#self-host-the-share-link-landing-page), you can create a link instead.
-3. On the receiving node, select **Add folder → Join by key or link**, paste it, and set a different absolute directory on that node. Keep LAN discovery enabled for a local network, or enter a reachable peer's **sync** address under **Known hosts**. To use a configured Hub, explicitly enable Tracker and Relay in the form or share preferences.
+1. On the first node, select **+ Add Share → Create Share**. New shares default to D/E/F: use D for read/write, E for read-only, and F only for a ciphertext replica. Select G/H (v4) or A/B (v2) explicitly if needed. M identity keys are created only in the linked-device workflow, not from this form. Enter an absolute local path. Use an empty directory for the first test, and uncheck **Allow a non-empty directory** unless you intentionally want to share existing files.
+2. Open the new share's **Keys & Settings**. Give the other node a **read-only key** if it only needs to receive. Use a read/write key only if that node should also be able to publish changes and deletions. If you set up a [share-link landing page](rustle-sync-hub.md#self-host-the-share-link-landing-page), you can create a link instead.
+3. On the receiving node, select **+ Add Share → Join by key or link**, paste it, and set a different absolute directory on that node. Keep LAN discovery enabled for a local network, or enter a reachable peer's **sync** address under **Known Hosts**. To use a configured Hub, explicitly enable Tracker and Relay in the form or share preferences.
 4. Write one test file on the first node. Open the share's **Peers** and **Files** tabs to check the connection and whether the file has been indexed and downloaded. For a read/write share, test a change in the other direction before relying on it.
 
 In a share’s **Files** tab, use the arrows to expand or collapse folders. Hover over a name to see its full relative path. Search matches the full path and shows the matching entries with their parent folders. Clearing search restores your previous view. Browsing the tree does not select or download files.
 
 ## Advanced sharing
 
-Use advanced sharing to approve members individually, change one member’s permissions, or revoke their access. An invitation lets the recipient request access; it does not grant access to files. In the Python daemon’s Web UI, open **高级共享** (Advanced sharing) in the top bar. Members connect to the owner over TCP. Enter an address or leave it blank to discover the owner over LAN or a self-hosted Tracker configured on both nodes. Discovery does not grant access. Use **刷新状态** (Refresh status) to check for new requests or approval.
+Use advanced sharing to approve members individually, change one member’s permissions, or revoke their access. An invitation lets the recipient request access; it does not grant access to files. In the Web UI top bar, open **Advanced Shares**. Members connect to the owner over TCP. Enter an address or leave it blank to discover the owner over LAN or a self-hosted Tracker configured on both nodes. Discovery does not grant access. Use **Refresh Status** to check for new requests or approval.
 
 1. As owner, create the share and send the invitation. If the member needs a direct address, also send the reachable **sync address** (host and TCP port, not the Web UI address).
 2. As member, join with the invitation, specify an empty directory on the daemon’s host, and wait for approval.
-3. As owner, list pending requests and approve the member as read-only (`read`) or read/write (`write`). Choose **拒绝申请** (Deny request) to decline a pending request without granting access. The applicant sees **申请已拒绝** (Request denied). You can change or revoke an approved member’s permission later.
+3. As owner, list pending requests and approve the member as read-only (`read`) or read/write (`write`). Choose **Deny** to decline a pending request without granting access. The applicant sees **Denied**. You can change or revoke an approved member’s permission later.
 
 Limited-use invitations consume a use when the owner registers a new applicant identity. Reconnecting with the same pending request does not consume another use. Once the limit is exhausted, a new applicant cannot register a request or receive access; a local pending or connecting state alone does not establish that the owner received the request. Check the owner's pending requests and remaining uses, and generate a new invitation if needed. In verbose owner logs, `Advanced invitation exhausted` distinguishes this rejection from expiry without logging invitation or applicant identifiers.
 
@@ -54,7 +56,7 @@ When automatic sync is enabled for My Devices, a linked folder gets a new direct
 
 ## Remove a folder from My Devices
 
-On devices linked by the same M key, open the folder’s settings and choose **从所有关联设备移除** (Remove from all linked devices). This removes the folder from the sync list and stops syncing it on those devices. An offline device applies the removal after it reconnects. Already downloaded files stay in place. To stop syncing only on this device, choose **断开共享** (Disconnect) instead.
+On devices linked by the same M key, open the folder’s settings and choose **Remove from My Devices**. This removes the folder from the sync list and stops syncing it on those devices. An offline device applies the removal after it reconnects. Already downloaded files stay in place. To stop syncing only on this device, choose **Disconnect Share** instead.
 
 The equivalent management operation is `DELETE /api/v2/folders/{id}?fromalldevices=true`. Start a new share with a new key if you want to share the folder again across the same linked devices.
 
@@ -67,13 +69,13 @@ The equivalent management operation is `DELETE /api/v2/folders/{id}?fromalldevic
 
 For management API clients, `PATCH /api/v2/folders/{id}/files/{fileId}` with `{"download":false}` evicts only the local copy. Deselecting a directory evicts its unchanged downloaded regular descendants, retains the directory and signed versions, and leaves locally modified or ignored files untouched. Explicitly adding `"remove":true` publishes a signed deletion to other devices instead. The latter requires a writable selective share and a complete, unchanged local regular file; directories, placeholders, incomplete files and read-only shares are rejected. A successful request returns `{"id":fileId,"removed":true}` after saving the deletion record, so the file no longer appears in the live list. The legacy `setfilemode` action with `selected=false&removefromall=true` follows the same deletion rules.
 
-In the share details under **Sync preferences**, toggle **Selective sync** and save to change the sync mode of a connected share (except ciphertext-only F shares). Enabling it keeps already downloaded files selected without evicting them; disabling it allows all available files to download. **Show .rsls placeholders** controls only the placeholder files; it does not turn selective sync on or off. API clients can change the mode with `PATCH /api/v2/folders/{id}`, setting `{"synclevel":1}` for selective or `{"synclevel":2}` for full sync.
+In the share details under **Preferences**, toggle **Selective sync** and save to change the sync mode of a connected share (except ciphertext-only F shares). Enabling it keeps already downloaded files selected without evicting them; disabling it allows all available files to download. **Show .rsls placeholders (placeholder files only)** controls only the placeholder files; it does not turn selective sync on or off. API clients can change the mode with `PATCH /api/v2/folders/{id}`, setting `{"synclevel":1}` for selective or `{"synclevel":2}` for full sync.
 
 After clearing local copies, selecting a nested file downloads that file only, even if its parent folder was excluded. Other files in that folder stay remote-only until selected.
 
 ### Show placeholders for selective downloads
 
-For a selective share, open its **Sync preferences** in the Web UI, enable **Show .rsls placeholders**, and save. A remote file such as `reports/budget.pdf` that is not on this device appears next to its intended location as `reports/budget.pdf.rsls`. Select **Download** in the Web UI to get the real file; opening the placeholder itself only shows instructions. The placeholder disappears after download and returns if you remove the local copy through selective sync. Deleting the placeholder by hand neither deletes the shared file nor cancels its download; Rustle Sync recreates it while the real file is absent. The extension does not imply compatibility with other clients’ placeholders.
+For a selective share, open its **Preferences** in the Web UI, enable **Show .rsls placeholders (placeholder files only)**, and save. A remote file such as `reports/budget.pdf` that is not on this device appears next to its intended location as `reports/budget.pdf.rsls`. Select **Download** in the Web UI to get the real file. With the macOS menu bar app (`Rustle Sync.app`), opening a `.rsls` placeholder opens the share view in the Web UI so you can request the download (it does not automatically download the file); on Linux or outside the macOS app, opening the placeholder only shows instructions. The placeholder disappears after download and returns if you remove the local copy through selective sync. Deleting the placeholder by hand neither deletes the shared file nor cancels its download; Rustle Sync recreates it while the real file is absent. The extension does not imply compatibility with other clients’ placeholders.
 
 This setting is off by default and applies only to selective, non-ciphertext shares. Managed placeholders are not synced, do not replace existing files, and are removed when you disable the setting or unlink the share. A same-name local file or an unwritable directory may prevent a marker from appearing; the remote file remains in the Web UI. Set `{"placeholders": true}` with `PATCH /api/v2/folders/{id}/prefs`, or set `"enable_placeholders": true` on a startup `shared_folders` entry with `"selective_sync": true`.
 
@@ -93,7 +95,7 @@ Open **Manage → Peers** for a standard or advanced share. The list updates whi
 ## Scanning, bandwidth limits, and resuming from multiple sources
 
 - OS file notifications (inotify on Linux and FSEvents on macOS) can trigger rescans. `folder_rescan_interval` controls periodic scans. Edit `.sync/IgnoreList` at the root of the share to filter files on this node; on macOS, consider ignoring Finder and Spotlight metadata such as `.DS_Store`, `._*`, `.Spotlight-V100`, `.Trashes`, and `.fseventsd` if you do not want to sync them. `.sync/StreamsList` controls syncing of supported Linux and macOS extended attributes (up to 64 KiB per attribute; larger values such as oversized macOS `com.apple.ResourceFork` streams are skipped without blocking sync). Test your rules on a small directory to make sure needed files aren't excluded.
-- `download_limit` and `upload_limit` set startup limits in KiB/s, where `0` means unlimited. You can change limits in global settings while the node is running or use a weekly schedule. Schedules use the node's local time. In a schedule, `-1` means unlimited and `0` pauses transfers in that direction.
+- `download_limit` and `upload_limit` set startup limits in KiB/s, where `0` means unlimited. You can change limits in global settings while the node is running or use a weekly schedule. Schedules use the node's local time. A skipped daylight-saving hour does not run; a repeated hour follows the same rule both times. If the clock cannot be read, global limits apply, without clearing manual pause. In a schedule, `-1` means unlimited and `0` pauses transfers in that direction.
 - After a download interruption, a node can reuse verified pieces. If another source has the same signed version, the node can fetch missing pieces from that source. Back up the state directory before moving or clearing it.
 
 ## File transfers, archives, and recovery
@@ -104,9 +106,9 @@ Open **Manage → Peers** for a standard or advanced share. The list updates whi
 
 ## Status and diagnostics
 
-Open **状态与诊断** (Status and diagnostics) in the Web UI. Filter history by kind or text, mark notifications as read, inspect and acknowledge alerts, or rescan an affected folder. Acknowledging an alert does not fix it; the alert clears after recovery. Resetting session counters does not disconnect shares or clear history.
+Open **Diagnostics** in the Web UI top bar. Filter history by kind or text, mark notifications as read, inspect and acknowledge alerts, or rescan an affected folder. Acknowledging an alert does not fix it; the alert clears after recovery. Resetting session counters does not disconnect shares or clear history.
 
-CPU usage measures the daemon process. Disk occupancy refers to the filesystem containing daemon state, not individual shares. On Linux and macOS the metrics API also provides process disk read/write rates when available. Structured history retains up to 4,096 events for seven days. Export and cleanup apply to this journal, not system logs. It does not record credentials or request bodies, but may include relative file paths, so review it before sharing.
+CPU usage measures the daemon process. Disk occupancy refers to the filesystem containing daemon state, not individual shares. On Linux and macOS the metrics API also provides process disk read/write rates when available. The Windows port has native diagnostic primitives for CPU time, caller-available disk capacity, and process I/O transfer counters (which include cached file reads/writes and network/device traffic, not physical disk traffic alone). These primitives do not yet enable the native Windows daemon. Structured history retains up to 4,096 events for seven days. Export and cleanup apply to this journal, not system logs. It does not record credentials or request bodies, but may include relative file paths, so review it before sharing.
 
 | Operation | Management API (`/api/v2`) |
 | --- | --- |
@@ -133,6 +135,8 @@ Legacy diagnostics also include:
 These are Rustle management responses; exact original-client success payloads and persistence behavior remain unverified.
 
 ## Use the management API
+
+See the [management HTTP API reference](management-api.md) for routes, authentication, response conventions and a read-only automation example.
 
 Creating a folder or generating a new key without choosing a format defaults to D/E/F. Use `version: 2` for A/B or `version: 4` for G/H. Joining with an existing key or link keeps its format. One-time file transfers still default to v4. `POST /api/v2/folders` rejects `"master": true` and supplied M keys with HTTP 400; create or join a linked-device identity with `POST /api/v2/master`.
 

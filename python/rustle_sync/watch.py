@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 
-"""Turn Linux inotify and macOS FSEvents notifications into requests to rescan shared folders."""
+"""Turn native filesystem notifications into requests to rescan shared folders."""
 
 from collections import defaultdict
 from contextlib import contextmanager
@@ -428,4 +428,17 @@ class _FSEventsWatcher:
             self._wake_loop()
 
 
-DirectoryWatcher = _FSEventsWatcher if sys.platform == "darwin" else _InotifyWatcher
+if sys.platform == "win32":
+    from .windows_watch import WindowsWatcher as DirectoryWatcher
+else:
+    DirectoryWatcher = _FSEventsWatcher if sys.platform == "darwin" else _InotifyWatcher
+
+
+def create_directory_watcher(enabled):
+    """Optional notification helper; the scheduler always retains periodic scans."""
+    if enabled:
+        try:
+            return DirectoryWatcher()
+        except (AttributeError, OSError) as error:
+            log.warning("File notifications are unavailable; using periodic scans: %s", error)
+    return None

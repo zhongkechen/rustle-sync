@@ -7,9 +7,11 @@ import errno
 import os
 from pathlib import Path
 import secrets
+import sys
 import unicodedata
 
 from .ignore import INTERNAL_NAMES, internal_name
+from .windows_names import windows_component_error
 
 
 PROBE_PREFIX = ".rustle-sync-volume-"
@@ -32,6 +34,7 @@ class VolumeBehavior:
     unicode_normalizing: bool = False
     utf8_only: bool = False
     name_max: int | None = None
+    windows_names: bool = False
 
     @property
     def folds_names(self):
@@ -60,8 +63,19 @@ class VolumeBehavior:
             return False
         return unicodedata.normalize("NFC", left_text) == unicodedata.normalize("NFC", right_text)
 
+    def unrepresentable_message(self, path):
+        if self.windows_names:
+            limit = min(self.name_max or 255, 255)
+            for depth, part in enumerate(path, 1):
+                if reason := windows_component_error(part, limit):
+                    return (f"Cannot store Windows name: component {depth} ({reason}); "
+                            "signed remote entry retained")
+        elif self.utf8_only and any(_utf8(part) is None for part in path):
+            return unrepresentable_message(path)
+        return None
+
     def unrepresentable_path(self, path):
-        return self.utf8_only and any(_utf8(part) is None for part in path)
+        return self.unrepresentable_message(path) is not None
 
     def encrypted_name_error(self, path):
         # F replica components are ASCII Base32. Unlike arbitrary Unicode
@@ -97,9 +111,10 @@ UTF8_ONLY = VolumeBehavior(utf8_only=True)
 def detect_volume(root):
     """Probe the destination directory instead of assuming behavior from the OS."""
     root = Path(root)
+    windows_names = sys.platform == "win32"
     try:
-        limit = os.pathconf(root, "PC_NAME_MAX")
-        name_max = limit if limit > 0 else None
+        limit = None if windows_names else os.pathconf(root, "PC_NAME_MAX")
+        name_max = limit if limit and limit > 0 else None
     except (OSError, ValueError):
         name_max = None
     probe = root / f"{PROBE_PREFIX}{secrets.token_hex(8)}"
@@ -121,16 +136,17 @@ def detect_volume(root):
             listed = {os.fsencode(entry.name) for entry in os.scandir(probe)}
             nfd_path = probe / os.fsdecode(nfd)
             unicode_normalizing = nfc in listed and nfd_path.exists() and nfd not in listed
-        non_utf8 = os.path.join(os.fsencode(probe), b"utf8-\xff")
-        try:
-            fd = os.open(non_utf8, os.O_CREAT | os.O_WRONLY, 0o600)
-            os.close(fd)
-            os.unlink(non_utf8)
-        except OSError as error:
-            utf8_only = error.errno == getattr(errno, "EILSEQ", None)
-        return VolumeBehavior(case_insensitive, unicode_normalizing, utf8_only, name_max)
+        if not windows_names:
+            non_utf8 = os.path.join(os.fsencode(probe), b"utf8-\xff")
+            try:
+                fd = os.open(non_utf8, os.O_CREAT | os.O_WRONLY, 0o600)
+                os.close(fd)
+                os.unlink(non_utf8)
+            except OSError as error:
+                utf8_only = error.errno == getattr(errno, "EILSEQ", None)
+        return VolumeBehavior(case_insensitive, unicode_normalizing, utf8_only, name_max, windows_names)
     except OSError:
-        return VolumeBehavior(name_max=name_max)
+        return VolumeBehavior(name_max=name_max, windows_names=windows_names)
     finally:
         try:
             for entry in os.scandir(probe):

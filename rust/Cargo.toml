@@ -1,6 +1,6 @@
 [package]
 name = "rustle-sync"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 license = "MPL-2.0"
 description = "Native Rustle Sync peer-to-peer synchronization daemon"
@@ -10,14 +10,17 @@ readme = "README.md"
 include = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "src/**", "assets/**"]
 
 [dependencies]
-aes = "0.9"
 anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+aes = "0.9"
 ascii = "1"
 chunked_transfer = "1"
 httpdate = "1"
 log = "0.4"
 cbc = { version = "0.2.1", features = ["alloc"] }
-clap = { version = "4", features = ["derive"] }
 data-encoding = "2"
 ed25519-dalek = "2"
 flate2 = "1"
@@ -33,7 +36,6 @@ roxmltree = "0.21"
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1", features = ["event", "fs", "net"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 sha1 = "0.11"
 sha2 = "0.10"
 sha3 = "0.10"
@@ -43,6 +45,13 @@ unicode-normalization = "0.1"
 ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
 url = "2"
 zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+socket2 = { version = "0.6.7", features = ["all"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 # The debug E2E publisher verifies every signed manifest page. Optimize the
 # existing curve dependency so the same checks fit the bounded bulk case.

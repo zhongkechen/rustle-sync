@@ -20,7 +20,7 @@ brew install openssl@3
 bash packaging/macos/build-dmg.sh
 ```
 
-The build writes `dist/rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` checksum. For standalone Linux source builds, see [the Linux packaging guide](../packaging/linux/README.md). Development builds are not release packages; for released installations see [Quick Start](../README.md#installation).
+The build writes `dist/rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` checksum. For standalone Linux source builds, see [the Linux packaging guide](../packaging/linux/README.md). Development builds are not release packages; for released installations see [installation guide](installation.md).
 
 Maintain shared packaging inputs under [`resources/`](../resources/): Web UI files in [`assets/`](../resources/assets/) and the canonical SQLite schema in [`sql/`](../resources/sql/). Python and Rust link to these inputs from their source trees and bundle them in their distributions. Container builds under [`packaging/containers/`](../packaging/containers/) copy the inputs directly from this directory. For development on Windows, clone with Git symlink support enabled.
 
@@ -30,6 +30,83 @@ Maintain shared packaging inputs under [`resources/`](../resources/): Web UI fil
 | Publishing, writing files, and local filtering | [publish.py](../python/rustle_sync/publish.py), [filesystem.py](../python/rustle_sync/filesystem.py), [ignore.py](../python/rustle_sync/ignore.py) |
 | Daemon, management API, and web interface | [daemon.py](../python/rustle_sync/daemon.py), [http_api.py](../python/rustle_sync/http_api.py), [webui.py](../python/rustle_sync/webui.py) |
 | Local state and indexes | [store.py](../python/rustle_sync/store.py), [index.py](../python/rustle_sync/index.py), [sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
+
+## Windows bootstrap (development only)
+
+Native Windows synchronization is not yet supported. For the first packaging
+step of [#110](https://github.com/zhongkechen/rustle-sync/issues/110), a Windows
+x64 runner builds and installs the Python wheel in a clean environment. With
+PowerShell 7 and Python 3.13 or 3.14 (x64), run from the repository root:
+
+```powershell
+./packaging/windows/test_python_wheel.ps1
+```
+
+The script stages the canonical Web UI assets, SQLite schema and TLS parameters
+from `resources/` even if Git checked out symlinks as regular files. It builds
+a wheel into a disposable directory, installs it outside the checkout and
+verifies the executable's version, help and command discovery, configuration
+inspection, and exact bundled resources. Runtime operations explicitly refuse
+to run before accessing state or starting network listeners. The Windows
+bootstrap workflow does not replace existing Linux/macOS gates or publish a
+release.
+
+The Windows MSVC Rust **inspection bootstrap** uses the same CLI argument
+definitions and startup config validator as the Unix daemon. On Windows x64,
+with PowerShell 7, Python 3.13 and rustup installed, execute:
+
+```powershell
+./packaging/windows/test_rust_cli.ps1
+```
+
+The script stages canonical Rust assets, SQL schema, TLS parameters and test
+vectors; builds and tests with `x86_64-pc-windows-msvc` and locked dependencies;
+checks the archive resource bytes and PE architecture; then runs the actual
+release-mode executable outside the checkout. Help, version and startup
+configuration inspection are available. All runtime operations refuse before
+opening state or keys or binding any listeners. This does not yet link the
+Unix-only OpenSSL/SQLite backend or run peer synchronization on Windows.
+It does not install or publish a release. Windows filesystem and network
+operations, backend dependencies, and full native interoperability remain
+future work tracked by
+[#109](https://github.com/zhongkechen/rustle-sync/issues/109).
+
+### Windows development CLI ZIP (not an installer or release)
+
+The first packaging fixture for [#121](https://github.com/zhongkechen/rustle-sync/issues/121)
+can validate a disposable development-only standalone CLI ZIP using the actual MSVC
+bootstrap executable from the preceding workflow:
+
+```powershell
+./packaging/windows/test_rust_cli.ps1 -ValidateDevelopmentZip
+```
+
+PR CI runs this optional check automatically. It validates the aligned source and
+executable versions, AMD64 PE32+ format, and packages the binary, MPL-2.0 license,
+development notice and machine-readable member digests. It verifies the SHA-256
+sidecar, exact member set and bytes, and runs the extracted executable in a fresh
+directory. For identical input bytes, ZIP output is deterministic, not a promise of
+bit-for-bit reproducible Rust compiler output. The standalone bootstrap does not
+need the dashboard/schema/TLS files: the staged source crate independently checks
+their canonical contents. The temporary archive is deleted at job cleanup; no
+artifact is signed, installed, uploaded to GitHub or published, and no PATH changes.
+
+For local development only, inspect an already built MSVC bootstrap and keep a
+disposable ZIP in a new directory:
+
+```powershell
+python packaging/windows/cli_bootstrap_zip.py ./rustle-sync.exe ./development-output
+```
+
+Optional `--tag vX.Y.Z --ref refs/tags/vX.Y.Z` arguments validate the proposed tag
+against source versions without creating any release. The development artifact is
+always marked as such, and the script refuses actual tag workflows as well as
+runtime-enabled binaries. Its SHA-256 is an integrity check, not proof of a trusted
+publisher. Public release packaging still requires a verified full daemon/CLI,
+tray integration and per-user installer, trusted Authenticode signing and
+timestamping followed by signature and final-checksum verification, then clean
+Windows VM install, sync, upgrade and uninstall tests. WinGet remains separate
+until the first direct-download release behavior is verified.
 
 ## GitHub issue and PR labels
 
@@ -51,9 +128,222 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 The Python tests don't require a third-party sync client. Check the results for platform-specific tests that were skipped.
 
+### Windows transport bridge and listener foundation
+
+The internal Rust uTP and Relay byte streams use a common bridge abstraction.
+Unix keeps its anonymous socket pair. Windows uses a temporary listener bound
+exclusively to IPv4 loopback (the socket enables `SO_EXCLUSIVEADDRUSE` before
+binding) and accepts only the connection whose two kernel-reported endpoint
+addresses match the still-open outgoing connection. It discards other
+connections, bounds setup time, and closes the listener before returning the
+pair. This does not change remote peer addresses or select TCP as the remote
+transport. The Python implementation already uses the portable
+`socket.socketpair()` interface; no wire change is needed.
+
+Windows uses ordinary exclusive TCP and UDP sockets for peer and Hub listeners
+in both implementations. Neither a competing ordinary bind nor WinSock
+`SO_REUSEADDR` can take over an occupied listener. An explicitly requested
+dual-stack IPv6 wildcard clears `IPV6_V6ONLY` before binding, and failure to
+enable it is returned as an error. Explicit addresses stay in their address
+family; a peer IPv4 wildcard with IPv6 enabled can try the dual-stack address
+and fall back to the original IPv4 wildcard. On Windows a peer IPv6 wildcard
+with IPv6 disabled requests IPv6-only TCP and UDP. Unix keeps its existing
+listener options and LAN multicast/broadcast sockets retain their separate
+reuse policy. A peer can use TCP and UDP on the same numeric port. An
+occupied uTP UDP port falls back to an automatically allocated port in the
+same family, while Tracker TCP and UDP must reserve the same actual port on
+Windows before publication (no independently advertised UDP fallback).
+DHT and uTP share the same actual socket when `dht_port` is omitted or equals
+the actual uTP port; explicit zero and any different available port use an
+independent socket. The uTP closed-window EOF probe uses the platform bridge
+without consuming pending bytes.
+
+On a port conflict, inspect the actual owning process, address family and
+TCP versus UDP binding (on Windows, for example, `Get-NetTCPConnection` and
+`Get-NetUDPEndpoint` with `LocalPort`; do not stop a process you do not own).
+A dual-stack wildcard reserves both families; two family-specific sockets
+may coexist on the same numeric port. Check startup messages and
+`/sync.conf` rather than assuming the configured or requested zero port is
+what was bound. Existing daemon-level failure policies differ for an
+unavailable dedicated DHT port or failure of both uTP binds (Rust errors,
+Python logs the unavailable listener); completing coordinated native
+startup/shutdown and matching failure policy is still part of #557.
+
+Until the full Windows backend builds and runs, the **same production Rust
+modules and unit tests** can be compiled and executed on native Windows using
+the temporary standalone manifest:
+
+```powershell
+cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --target x86_64-pc-windows-msvc
+python -m unittest discover -s python/tests -p test_socket_binding.py -v
+```
+
+The [Windows transport bridge check](../.github/workflows/windows-ci.yml)
+runs these unit tests, including exclusive binding, wrong-connector rejection,
+deadline, nonblocking reads, large transfer and half-close. The UDP tests use
+real IPv4 and IPv6 loopback datagrams in both directions on a single wildcard
+socket, check the unchanged source port through cloned handles, and test
+explicit-family binding; there is no alternate listener or skipped family.
+The TCP and UDP binding tests in both languages exercise same-port
+cross-family conflict, family-specific coexistence, real loopback
+payloads, UDP fallback/shared/dedicated port selection and release/rebind
+of listeners without active connections. Rust also checks combined Tracker
+allocation failure releases its TCP socket. These are production module
+tests, not a running Windows daemon or installed Hub; keep #557 and #116
+open for actual installed-client/Hub E2E, active connection shutdown/rebind,
+advertisement and failure-policy acceptance, interface/route discovery
+and network changes. Once the normal Rust suite runs
+on Windows, these tests can be run there directly.
+
+
+### Windows connected-socket waits
+
+Both implementations use bounded connected-socket waits and status-only
+Relay ownership probes. The Windows implementation uses Winsock
+`WSAPoll` rather than POSIX descriptors. Readiness includes terminal
+events: the owning reader still distinguishes data, half-close and reset
+with normal I/O. A Relay registration status check neither reads a record
+nor changes shared socket mode/timeouts, and an inconclusive probe cannot
+authorize replacing a live registration. Rust's uTP bridge additionally
+uses a one-byte MSG_PEEK on its *already nonblocking*, single-reader
+endpoint so pending data at a closed congestion window is not mistaken
+for FIN. Standard Rust TLS handshake waits use one monotonic deadline;
+incoming waits observe pause/shutdown cancellation at least every 250 ms
+while idle.
+
+The [native socket-wait checks](../.github/workflows/windows-ci.yml)
+exercise the production modules on real sockets: deadline, cancellation,
+unread data, abortive close, half-close, repeated connect/disconnect and
+two-way 2 MiB payloads with constrained buffers and slow reads. On native
+Windows run:
+
+```powershell
+cargo test --locked --manifest-path rust/platform-tests/socket-wait/Cargo.toml --target x86_64-pc-windows-msvc
+python -m unittest discover -s python/tests -p test_socket_wait.py -v
+```
+
+These checks do not launch Windows daemons or Hub. Keep #558 open until
+both installed backends and Hub pass the shared TCP, uTP, Tracker and
+forced Relay tests, including verified actual transport, stalled peer
+shutdown and resource cleanup. The protected Docker child-pipe path and
+listener binding/advertised port policy are separate issues.
+
+### Direct CLI Docker process bridge foundation
+
+The Rust direct CLI's `--docker-network` relay now connects its Docker child
+stdio through the same private byte-stream abstraction. Python also forwards
+child pipes through a socket pair, rather than passing pipe handles to
+`select()` (which only accepts sockets on Windows). Both retain internal
+network inspection, `ubuntu:24.04`, and `--pull=never`; regular direct CLI
+commands do not require Docker. Closing the bridge shuts down the socket,
+terminates/reaps the direct child if necessary, and bounds forwarding-worker
+cleanup. Docker-engine container removal and inherited handles of external
+descendants are separate lifecycle concerns.
+
+The native Windows bridge workflow also runs a real child-process fixture
+for both production modules: binary echo over 1 MiB, stdin half-close,
+early exit, cancellation with pending output, and missing executable. The Linux
+CLI command-shim case validates signed listing and binary transfer against a
+real peer, not an actual Docker network. Full installed Windows CLI acceptance
+requires a Windows Docker CLI with a Linux container engine, locally available
+relay image, internal bridge and an isolated peer (see #234/#537). Neither
+the child fixture nor shim establishes Windows synchronization support.
+
+### Same-root selective reconciliation
+
+For ordinary A/B sessions, the two directions of availability are independent:
+a response's `prev_hash` is the last validated summary observed from that
+peer for the signed root, not an echo of its request. A changed local
+availability is sent back even if the peer omitted its unchanged bitlist.
+Only a complete, digest-checked bitlist with the correct root, record
+order and piece-count bounds is cached (64 peers, up to 128 KiB each per
+folder). A hash-only reply can reuse a validated summary for that peer and
+root; it cannot supply new counts. Unsupported or missing summaries use the
+existing signed manifest fallback.
+
+A standard B selective reader with the same signed root can reconcile
+availability without directory or file-manifest requests. With no unmet
+local demand, it neither clones nor reapplies old signed history; real
+piece offers still use the existing transfer path. New selections and
+concurrent root changes retain the normal installation and signed metadata
+checks. An unchanged notification is ignored only for a settled selective
+reader whose signed root, cached peer digest and local availability still
+match; changed or unknown hints wake synchronization. When a standard B reader has no selected paths, a per-folder, per-announced-root metadata
+import guard prevents several authenticated sessions from concurrently
+materializing changed-root manifests. A busy session closes its state
+exchange and retries normally, without recording a completed reconciliation;
+after the guard is acquired the prior local root is rechecked. The guard
+is released after the authenticated metadata import, or on any failure.
+Readers with selected paths and normal piece transfers are unaffected.
+This targets repeated allocation and concurrent metadata peaks, not all
+retained allocator pages. Other share types retain the existing
+reconciliation path. See #517 for allocator and long-idle measurements.
+
 ## End-to-end tests
 
 The management file list uses the raw byte path for identity and merging partial progress. In its JSON `name` and `path` fields, each invalid UTF-8 byte is represented by `\xNN` (lowercase hexadecimal); valid UTF-8 characters are unchanged. A literal backslash is not permitted in indexed names, so these displays are distinct. File IDs still hash the original byte path. The display encoding does not change wire paths. Both daemons persist selections and exclusions as lowercase hex of the full relative local path bytes in the v1 folder configuration (ADR 0001), separate from the display string. The required credential-family `format` field distinguishes new records from pre-release records whose lists held ordinary filesystem strings. After validating existing registrations, daemons upgrade unformatted lists without guessing whether a literal filename is hex. For earlier Python volumes with surrogate-escaped invalid UTF-8 selections, first start and stop the updated Python daemon before handing the volume to Rust, because old JSON may contain isolated surrogates. Do not open an upgraded volume with an older development build. The regression exercises raw-byte and valid Unicode names together, selective download, local eviction, exact stored byte paths and restart. The actual-peer regression exercises UTF-8 Unicode and literal hex-looking names; the [Resilio filename encoding contract](https://help.resilio.com/hc/en-us/articles/205450355-My-files-don-t-sync) specifies UTF-8. Independent Python daemon subprocess fixtures exercise all raw-byte names together for target-side selection, eviction and restart, plus target-to-fixture publication of the exact bytes. The protocol fixtures are reported separately from actual-peer interoperability.
+
+**Windows filename policy foundation (development only).**
+
+The ordinary-file namespace policy for [#111](https://github.com/zhongkechen/rustle-sync/issues/111)
+accepts only UTF-8 byte components that can be represented without rewriting
+their Unicode spelling in ordinary Win32 paths. It rejects device names
+(including DOS device names with extensions and superscript COM/LPT digits),
+alternate-stream colons, forbidden punctuation/control characters, trailing
+spaces/dots and components exceeding the conservative NTFS limit of 255 UTF-16
+code units (or a smaller supplied volume limit). The policy does not apply
+Windows constraints to Linux or macOS and does not change wire names or
+Unicode normalization. Internal metadata aliases are still protected by the
+directory's observed name-equivalence rules. The shared fixture
+[`windows-names.json`](../resources/test-vectors/windows-names.json) contains
+valid and invalid protocol byte sequences used by both implementations.
+
+When the Windows name policy is selected in the daemon's existing volume
+behavior, an unrepresentable ordinary file is isolated before path I/O:
+the signed record remains under its exact original bytes, a newer signed
+version can update that record, and a signed remote deletion clears the
+conflict without deleting a local alias. Scans cannot infer deletion from
+the invalid name, and warnings are reconstructed from the index after
+restart. The tests exercise this policy on disposable host directories,
+not Windows filesystem behavior. Native Windows support still requires
+handle-based directory traversal, volume/length and per-directory case
+sensitivity queries, short-name and reparse-point alias checks (#112),
+safe namespace separation for named streams (#114), and equivalent checks
+in direct CLI, migration, and offline decryption. Do not claim NTFS or
+Windows peer support from these policy tests. See Microsoft's
+[Win32 naming rules](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
+and [path limits](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation).
+
+**Windows server-path policy foundation (development only).** [#118](https://github.com/zhongkechen/rustle-sync/issues/118)
+builds on the ordinary filename component policy above. The shared vectors
+[`windows-server-paths.json`](../resources/test-vectors/windows-server-paths.json)
+exercise drive-absolute paths (`C:\Reports`), UNC paths with both server and share
+(`\\server\share\Reports`), spaces, Unicode and UTF-16 component limits. The
+lexical parser permits slash separators and a trailing separator but rejects
+drive-relative paths (`C:Reports`), root-relative paths, incomplete UNC paths,
+device namespaces, explicit extended path prefixes, empty interior components,
+dot segments and unrepresentable names. Its display helper strips an internal
+canonical drive or UNC extended prefix only after confirming the result is an
+ordinary representable path. Neither helper establishes physical containment,
+case/short-name identity or reparse-point safety; those require native
+handle-based filesystem checks (#112/#113). Do not treat these lexical tests as
+native Windows/UNC tests or enable the Windows daemon based on them.
+
+The legacy directory actions use the Windows lexical policy for explicit
+Windows inputs and display paths; the server still enforces its configured
+directory root. The add-share hint and reconnect prompt now request
+`/api/v2/client/suggestedfolderpath` instead of concatenating paths with the
+browser's separators. A missing or unsuitable default leaves the hint blank.
+A creation hint avoids existing directories; an `existing: true` reconnect
+hint selects only an existing ordinary child that is not another active share
+or daemon storage. Hints never create directories or authorize filesystem
+operations; the user can explicitly choose a different existing directory. The
+real browser workflow
+checks that an occupied default produces a distinct suggestion, manually
+reconnects to the original directory and verifies preserved data after restart.
+Native Windows access/capacity metrics, drive selection, UNC availability,
+overlap discovery through junctions, all REST/CLI/configuration entry points
+and real NTFS/SMB I/O remain open in #118.
 
 Standard folder registration and preference updates use the same REST preference parser: JSON booleans for flags and an integer from 0 to 4 for `transferpriority`. The canonical discovery fields `searchlan`, `searchdht`, `usetracker`, and `relay` take precedence over their aliases `search_lan`, `use_dht`, `use_tracker`, and `use_relay_server`. An initially paused share must not scan or synchronize before it is resumed. The management regression checks invalid registration, preference precedence, persistence after restart, and exact delivery only after resume.
 
@@ -78,6 +368,40 @@ Chromium (or Google Chrome) and Node.js. The advanced-sharing and signed A/B his
 | Select a feature and run a target/peer pairing | [Feature matrix](#select-a-profile) |
 | Drive a client with a different management API | [External adapters](#external-adapters) |
 | Check a feature's on-disk contract | [Local storage checks](#verify-local-storage) |
+
+### Windows console shutdown foundation
+
+The shared runner distinguishes graceful stop from process crashes. On Linux
+and macOS it requests `SIGTERM`. On Windows it starts an owned console process
+group and requests `CTRL_BREAK_EVENT`; `Popen.terminate()` and `kill()` are
+forced process termination there. The management shutdown assertions still
+require exit code zero, not a fallback kill. The runner reports a forced
+fallback and fails a Windows graceful endpoint stop if it had to force exit.
+
+The native **Windows shutdown primitives** job tests real, isolated child
+processes under CPython 3.13/3.14 and an MSVC-compiled fixture using the Rust
+console handler, with actual listener ports, graceful completion markers and
+forced exits. This verifies the handlers and runner lifecycle only: full
+Windows daemon execution, launcher process-tree ownership, sign-out/close
+deadlines, disk metrics and synchronization recovery are not certified by
+these fixtures. The ordinary E2E suite still requires Linux or macOS.
+
+### Windows launcher ownership foundation
+
+The initial native launcher component in [packaging/windows](../packaging/windows)
+holds an exclusive handle to an instance-lock file in its own per-user state
+directory, separate from daemon data. It launches only its selected executable
+with explicit config, storage and IPv4 loopback management port; it never
+attaches to or stops an independent daemon. A port already in use is an error.
+A child must own the listener in the Windows TCP table before a custom HTTP
+or HTTPS URL is exposed; this does not yet certify HTTP/TLS readiness.
+
+The Windows CI uses a standalone disposable native executable with the daemon
+console handler from the shutdown foundation to verify ownership, normal exit,
+port release and instance lock release. It does not install or launch a full
+Windows daemon or tray UI. Configuration parsing, private ACL provisioning,
+log retention, HTTP/TLS readiness, tray controls, startup preferences, child
+process trees and sign-out/crash recovery remain open work.
 
 ### Discover tests
 
@@ -125,7 +449,9 @@ recovery, metadata, devices, diagnostics) and **ordered endpoint pairing**
 capability filter, not an implementation or a separate test suite.
 Public CI runs all four Python/Rust pairings on Linux. On macOS it runs only
 Rust → Python and Python → Rust; the implementation-specific tests and DMG build
-still run on macOS. Tests that exercise only the target, such as invalid volume
+still run on macOS. Windows #120 uses the same two ordered mixed-backend E2E
+directions once both native runtimes are available; same-backend Windows
+E2E runs are not required. Native module tests remain independent. Tests that exercise only the target, such as invalid volume
 rejection, have the same assertion regardless of peer.
 
 The two `test_non_utf8_filename_*` cases require a Linux filesystem that
@@ -139,6 +465,23 @@ passed. Full profile/feature runs still require every applicable case to pass.
 Explicit `--case` selections containing a non-applicable case return nonzero.
 The four public Linux target/peer pairings exercise real daemon transfers;
 this does not establish third-party raw-filename support.
+
+The native Windows E2E foundation checks actual kernel port leases across
+independent test processes (including process failure), detects configured
+IPv4/IPv6 TCP/UDP dynamic port ranges without changing the host, and discovers
+Chromium, Chrome or Edge plus Node. It lists the entire shared case set
+without running unsupported daemons. Once both genuinely installed x64
+runtime artifacts work, run on a Windows runner using PowerShell:
+
+```powershell
+python e2e/windows_mixed_run.py --rust-exe "C:\fixture\Rustle Rust\rustle-sync.exe" --python-venv "C:\fixture\Rustle Python" --report-dir "C:\fixture\mixed-results"
+```
+
+This entry point invokes the full profile twice, with distinct target and
+peer commands and separate reports, and returns failure if either direction
+fails or a report is absent. It does not turn an inspection-only executable
+into a passing E2E run. POSIX-specific fixture requirements still need
+native Windows equivalents before #120 can be closed.
 
 Choose the commands by role. In the CLI workflow, `--target-adapter` runs the CLI
 and `--peer-adapter` runs its server. In the linked-device and ciphertext-replica
@@ -171,6 +514,38 @@ transport tests measure completed direct and outbound relay tunnels over 25
 seconds, verify actual delivery after local/remote edits, and keep the original
 relay-to-direct upgrade regression. Advanced and internal service shares
 retain their normal polling policy.
+
+Periodic Tracker, LAN and DHT refreshes of an already observed route do not
+reset its failed-connection retry timer. A new or reappearing route can be
+considered independently, and network changes invalidate old direct retry
+state. Outbound candidates attributed to one known peer of one share are
+tried without overlapping direct dial workers; independent peer IDs and
+anonymous/manual routes are not globally suppressed. Relay fallback retains
+its independent lease, and authentication still verifies the observed
+identity. The shared Tracker regression counts real refused TCP attempts
+under repeated announcements, holds two freshly advertised forwarding routes
+before authentication, requires only one active dial, then releases the gate
+and verifies exact file delivery from the selected peer.
+
+Direct route outcomes and Relay outcomes are accounted independently:
+a failed route waits 2, 4, 8, 16, 32, 64, 128, 256, then 300 seconds
+from the end of its trial even if a Relay lease is held, deferred, fails
+or succeeds. A skipped dial leaves prior direct retry and idle history
+unchanged; only an actual successful direct reconciliation resets failure
+history. Relay polls have their own peer-scoped lease, cooldown and
+revision-sensitive idle cadence, and do not depend on an eligible direct dial.
+Both consume the same bounded outbound worker capacity in Rust. A newly
+discovered valid route and network reload still wake direct attempts.
+The authenticated `GET /api/v2/client/session` aggregate
+`outbound_contacts` counters distinguish completed direct route trials (not
+individual TCP SYNs), failures, reconciliations and skips; relay starts and
+eligible lease/cooldown/capacity deferrals; and newly started outbound
+worker threads (Rust contact workers, Python parallel TCP peer-pool threads).
+The counters contain no endpoints or peer identities and reset with existing
+session counters. The shared v2 regression uses two rejected loopback routes
+and an actual assisting peer over a real Relay, then discovers a valid direct
+route. It counts target-side dials and verifies exact received file bytes,
+without asserting the peer implementation's scheduler.
 
 The IPv6 loopback LAN case repeats with fresh peers in both startup orders,
 requires an authenticated online IPv6 TCP peer and exact file bytes, and
@@ -491,6 +866,10 @@ clients, adapter implementations, invocations and logs outside the public reposi
 
 ## Benchmark large signed-history imports
 
+For the opt-in glibc versus jemalloc comparison using an identical Rust release
+executable, distinct real peers and post-import idle measurements, see
+[allocator retention benchmark](../benchmarks/allocator.md).
+
 This opt-in benchmark creates and deletes disposable files through a real
 loopback sender, then imports into an empty selective Rustle receiver with
 placeholders enabled. Use release builds and the same sender and filesystem
@@ -516,6 +895,8 @@ live-file metadata in transactions of at most 128 candidates, releasing the
 folder index lock between batches. Placeholder reconciliation is coalesced
 across the incoming update, rather than repeated for each row.
 
+
+For the separate manifest-serving cursor experiment with a stopped signed history, see the [benchmark and measured results](../benchmarks/tombstone_manifest.md).
 
 ## Verify local storage
 
@@ -676,13 +1057,13 @@ Push workflows keep their path filters. Release checks run independently of PR s
 | GitHub Release | Attaches verified Linux binaries and Apple Silicon DMG with checksums | Attaches verified Linux binaries and Apple Silicon DMG with checksums |
 | Homebrew tap | Verifies cask/formula on macOS and Linux, then proposes a tap update PR via the `homebrew-tap` environment | Skipped |
 
-Rust on Linux remains the alpha deployment focus; prerelease packages do not imply stable compatibility guarantees. Existing GHCR master image builds continue to run independently of release gates.
+Experimental features and prerelease packages do not establish stable compatibility guarantees. Existing GHCR master image builds continue to run independently of release gates.
 
 Before a release, verify the proposed event locally without creating a tag or uploading:
 
 ```bash
 python3 packaging/check_release_version.py
-python3 packaging/check_release_version.py --tag v0.5.0-alpha.2 --ref refs/tags/v0.5.0-alpha.2 --prerelease true
+python3 packaging/check_release_version.py --tag v0.6.1 --ref refs/tags/v0.6.1 --prerelease false
 python3 -m unittest discover -s e2e/tests -p test_release_version.py
 ```
 
@@ -703,5 +1084,9 @@ Self-hosted CI reuses an available Rust stable toolchain with rustfmt. If rustup
 The default routing mode for ordinary CI is `auto`. For automatic selection, create a fine-grained token limited to this repository with **Administration: Read-only** and save it as the repository Actions secret `MACOS_RUNNER_READ_TOKEN`. The Ubuntu selector uses it solely to list runners; it is never passed to the Mac. With no credential, an unavailable inventory, an offline/busy runner or no matching Apple Silicon runner, the selector uses `macos-15`. An idle self-hosted runner must have the default `self-hosted`, `macOS` and `ARM64` labels. Optionally set the repository variable `MACOS_RUNNER_LABEL` to an additional label such as `rustle-macos`. Set `MACOS_RUNNER_MODE=hosted` to disable self-hosted routing or `MACOS_RUNNER_MODE=self-hosted` to select the isolated Mac explicitly without an inventory credential (this mode may queue while it is unavailable). Auto selection is a snapshot, not a reservation: another workflow can claim the runner before a job starts. Re-run with hosted mode if needed; a cancelled or failed test never counts as successful.
 
 Use only a disposable or isolated Mac/VM without personal data, persistent credentials, access to sensitive networks or signing keys; public repository workflows may be able to target registered self-hosted runners. The owner/same-repository/event checks in the selector are defense in depth, not an isolation boundary for untrusted workflow changes. GitHub [recommends using self-hosted runners only on private repositories](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners). External fork PRs take the GitHub-hosted route in the checked-in workflow. Install Xcode Command Line Tools, Homebrew with OpenSSL 3, stable Rust and rustfmt, Python 3.13 (`brew install python@3.13`), Node and Chrome or Chromium. The self-hosted E2E job uses Python 3.13 from the runner user's PATH or Homebrew, installing the Homebrew formula if missing. It adds the standard Apple Silicon Homebrew and rustup paths for launchd services and creates a job-local virtual environment. Only GitHub-hosted machines run `actions/setup-python`; do not create or change permissions on `/Users/runner` on your Mac. Ensure the runner user can write its temporary directory and uses disposable test data. Only GitHub-hosted macOS E2E and DMG jobs use the remote Rust cache action. Self-hosted jobs reuse the persistent local Cargo registry and omit remote restore/save to avoid post-job cache timeouts; compilation, tests and artifact validation remain required.
+
+For physical cross-host interoperability, an installed DMG and minimum supported macOS acceptance, use the [manual macOS / Linux checklist](macos-linux-acceptance.md). Same-host CI does not replace those results.
+
+For a repeatable **manual** Windows released-client acceptance matrix (not a passing report), see the [Windows interoperability checklist](windows-released-client-acceptance.md).
 
 [Back to the documentation index](../README.md#more-documentation)

@@ -240,6 +240,8 @@ mod platform {
         ) -> FSEventStreamRef;
         fn FSEventStreamSetDispatchQueue(stream_ref: FSEventStreamRef, q: DispatchQueue);
         fn FSEventStreamStart(stream_ref: FSEventStreamRef) -> u8;
+        #[cfg(test)]
+        fn FSEventStreamFlushSync(stream_ref: FSEventStreamRef);
         fn FSEventStreamStop(stream_ref: FSEventStreamRef);
         fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef);
         fn FSEventStreamRelease(stream_ref: FSEventStreamRef);
@@ -276,7 +278,7 @@ mod platform {
         let paths = event_paths as *const *const libc::c_char;
         let mut affected = FseventPending::default();
         #[cfg(test)]
-        let mut file_events = BTreeSet::new();
+        let mut file_events = BTreeMap::<Vec<u8>, BTreeSet<PathBuf>>::new();
         for index in 0..num_events {
             let flags = *event_flags.add(index);
             affected.record_flags(flags);
@@ -291,12 +293,16 @@ mod platform {
                 String::from_utf8_lossy(path)
             );
             #[cfg(test)]
-            if flags & (FSEVENT_HISTORY_DONE | FSEVENT_REPLACE_STREAM | 0x7) == 0 {
-                file_events.insert(path.to_vec());
-            }
+            let mut event_roots = (flags & (FSEVENT_HISTORY_DONE | FSEVENT_REPLACE_STREAM | 0x7)
+                == 0)
+                .then(|| file_events.entry(path.to_vec()).or_default());
             for (root, canonical) in &state.roots {
                 if relevant_fsevent(path, flags, canonical) {
                     affected.roots.insert(root.clone());
+                    #[cfg(test)]
+                    if let Some(roots) = event_roots.as_deref_mut() {
+                        roots.insert(root.clone());
+                    }
                 }
             }
         }
@@ -312,13 +318,7 @@ mod platform {
                 dirty.roots.extend(affected.roots);
                 dirty.replace_stream |= affected.replace_stream;
                 #[cfg(test)]
-                {
-                    let seen = dirty
-                        .expected_test_path
-                        .as_ref()
-                        .is_some_and(|expected| file_events.contains(expected));
-                    dirty.seen_test_path |= seen;
-                }
+                dirty.record_test_events(&mut file_events);
                 condvar.notify_one();
             }
         }
@@ -502,7 +502,17 @@ mod platform {
             let (lock, _) = &*self.signal;
             let mut pending = lock.lock().expect("FSEvents pending queue");
             pending.expected_test_path = Some(path.as_os_str().as_bytes().to_vec());
-            pending.seen_test_path = false;
+            pending.test_event_roots = None;
+        }
+
+        #[cfg(test)]
+        pub(super) fn flush_test_events(&self) {
+            assert!(!self.stream.is_null(), "FSEvents stream did not start");
+            // SAFETY: the stream is started. This is called by the test thread,
+            // not the callback queue, and without holding the pending mutex.
+            // FlushSync reduces queued startup notifications, but the OS can
+            // still generate additional records for the same operation later.
+            unsafe { FSEventStreamFlushSync(self.stream) };
         }
 
         #[cfg(test)]
@@ -510,16 +520,12 @@ mod platform {
             let (lock, condvar) = &*self.signal;
             let guard = lock.lock().expect("FSEvents pending queue");
             let (mut pending, _) = condvar
-                .wait_timeout_while(guard, timeout, |pending| !pending.seen_test_path)
+                .wait_timeout_while(guard, timeout, |pending| pending.test_event_roots.is_none())
                 .expect("wait for FSEvents callback");
-            // The callback records the path and merges its scan roots under
-            // this same mutex, so the native event is never ahead of its batch.
-            pending.expected_test_path = None;
-            if std::mem::take(&mut pending.seen_test_path) {
-                pending.take_scan()
-            } else {
-                None
-            }
+            // The callback records exact-path routing and merges the complete
+            // dirty batch under the same mutex. Other genuine events may
+            // affect sibling roots in that batch, including late mkdir flags.
+            pending.take_test_routing()
         }
 
         pub(super) fn wait(&mut self, timeout: Duration) -> Option<BTreeSet<PathBuf>> {
@@ -544,7 +550,13 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "windows", test))]
+#[path = "watch/windows.rs"]
+mod windows;
+#[cfg(target_os = "windows")]
+use windows as platform;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod platform {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
@@ -578,11 +590,11 @@ impl Watch {
 
     /// None means no notification; an inner None requests a full scan.
     pub(super) fn wait(&mut self, timeout: Duration) -> Option<Option<BTreeSet<PathBuf>>> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             self.0.wait(timeout).map(Some)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             self.0.wait(timeout).then_some(None)
         }
@@ -641,10 +653,10 @@ impl StreamRetry {
 struct FseventPending {
     roots: BTreeSet<PathBuf>,
     replace_stream: bool,
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     expected_test_path: Option<Vec<u8>>,
-    #[cfg(all(test, target_os = "macos"))]
-    seen_test_path: bool,
+    #[cfg(test)]
+    test_event_roots: Option<BTreeSet<PathBuf>>,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -654,6 +666,34 @@ impl FseventPending {
             // A replacement or remount can keep exactly the same canonical path.
             self.replace_stream = true;
         }
+    }
+
+    #[cfg(test)]
+    fn record_test_events(
+        &mut self,
+        file_events: &mut std::collections::BTreeMap<Vec<u8>, BTreeSet<PathBuf>>,
+    ) {
+        if let Some(roots) = self
+            .expected_test_path
+            .as_ref()
+            .and_then(|expected| file_events.remove(expected))
+        {
+            self.test_event_roots
+                .get_or_insert_with(BTreeSet::new)
+                .extend(roots);
+        }
+    }
+
+    #[cfg(test)]
+    fn take_test_routing(&mut self) -> Option<BTreeSet<PathBuf>> {
+        self.expected_test_path = None;
+        let event_roots = self.test_event_roots.take()?;
+        let scan_roots = self.take_scan().expect("native event did not wake a scan");
+        assert!(
+            event_roots.is_subset(&scan_roots),
+            "native event roots lost from scan"
+        );
+        Some(event_roots)
     }
 
     fn take_scan(&mut self) -> Option<BTreeSet<PathBuf>> {
@@ -807,6 +847,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_test_routing_distinguishes_delayed_sibling_from_target_event() {
+        use std::collections::BTreeMap;
+        let share = b"/private/tmp/share";
+        let sibling = b"/private/tmp/sibling";
+        let target = b"/private/tmp/share/nested/hello.txt";
+        let share_path = PathBuf::from("/private/tmp/share");
+        let sibling_path = PathBuf::from("/private/tmp/sibling");
+        let mut pending = FseventPending {
+            expected_test_path: Some(target.to_vec()),
+            ..Default::default()
+        };
+        // A late directory creation record and a new file can be delivered
+        // in one native batch. Both must wake their respective roots.
+        let mut events = BTreeMap::new();
+        for (path, flags) in [
+            (b"/private/tmp/sibling/watch-ready".as_slice(), 0x28100),
+            (target.as_slice(), 0x19100),
+        ] {
+            let mut event_roots = BTreeSet::new();
+            for (canonical, root) in [
+                (share.as_slice(), &share_path),
+                (sibling.as_slice(), &sibling_path),
+            ] {
+                if relevant_fsevent(path, flags, canonical) {
+                    event_roots.insert(root.clone());
+                    pending.roots.insert(root.clone());
+                }
+            }
+            events.insert(path.to_vec(), event_roots);
+        }
+        assert_eq!(
+            pending.roots,
+            BTreeSet::from([share_path.clone(), sibling_path])
+        );
+        pending.record_test_events(&mut events);
+        assert_eq!(
+            pending.take_test_routing(),
+            Some(BTreeSet::from([share_path]))
+        );
+        assert!(pending.roots.is_empty());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_fsevents_detects_file_and_ignore_list_changes() {
@@ -829,24 +912,23 @@ mod tests {
             "FSEvents did not reconcile both registered roots"
         );
 
-        // A directory-creation record can arrive after the stream starts.
-        // Wait for a later real callback in the sibling, then atomically
-        // discard that callback's batch along with earlier startup events.
+        // Directory-creation records can arrive after the stream starts.
+        // Prove the sibling is watched before testing the nested file.
         let timeout = Duration::from_secs(4);
-        // Creating and writing a file can deliver two callbacks. A late
-        // write to the sibling would pollute the next root-only assertion.
+        // One mkdir can produce separate inode and creation callbacks, even
+        // after FlushSync. Assert the actual marker record's routing, not the
+        // accumulated scan set, which can legitimately contain other roots.
         let marker = sibling.join("watch-ready");
         let canonical_sibling = sibling.canonicalize().expect("canonical sibling");
         watch
             .0
             .expect_test_event(&canonical_sibling.join("watch-ready"));
         fs::create_dir(&marker).expect("create startup marker");
-        assert!(
-            watch
-                .0
-                .take_test_event(timeout)
-                .is_some_and(|paths| paths.contains(&sibling)),
-            "FSEvents did not report the startup marker"
+        watch.0.flush_test_events();
+        assert_eq!(
+            watch.0.take_test_event(timeout),
+            Some(BTreeSet::from([sibling.clone()])),
+            "FSEvents did not route the startup marker only to its root"
         );
 
         let file = root.join("nested").join("hello.txt");
@@ -859,7 +941,7 @@ mod tests {
         assert_eq!(
             watch.0.take_test_event(timeout),
             Some(BTreeSet::from([root.clone()])),
-            "FSEvents did not notify only the changed root for nested file creation"
+            "FSEvents did not route the nested file event only to the changed root"
         );
 
         watch

@@ -12,11 +12,12 @@ from http_helpers import legacy_session
 from manifest_wire_peer import exchange
 from rustle_adapter import rustle_spec
 from profiles import requires_version
-from sync_scenarios import wait_for
+from sync_scenarios import wait_for, write
 
 
 def serve_fixture():
     from rustle_sync.__main__ import main
+    from rustle_sync import peer
     from rustle_sync.peer import PeerSession
 
     ordinary = PeerSession.state
@@ -26,27 +27,44 @@ def serve_fixture():
         if kind not in (b"get_files", b"get_files_next"):
             return ordinary(self, chan, channel, message, record_size)
         if kind == b"get_files":
-            channel.files = self.tree.query(message[b"paths"])
-            channel.offset = 0
+            channel.manifest = (channel.tree or self.tree).manifest_cursor(message[b"paths"])
         limit = int(Path("page-size").read_text())
-        page = channel.files[channel.offset:channel.offset + limit]
-        channel.offset += len(page)
-        more = len(channel.files) - channel.offset
+        page = channel.manifest.page(limit) if channel.manifest is not None else []
+        more = channel.manifest.remaining if channel.manifest is not None else 0
+        if not more:
+            channel.manifest = None
         self.tunnel.message(chan, {b"m": b"files", b"files": page, b"more": more})
         with Path("pages-sent").open("a") as handle:
             print(kind.decode(), len(page), more, file=handle)
 
-    PeerSession.state = state  # Only the sender's batching differs.
+    def passive_poll(session):
+        # The dedicated fixture supplies signed pages when queried, but must
+        # not proactively offer them before the receiver exercises its pull.
+        # Leave the ordinary incoming receive/upload loop active and don't
+        # mark this deliberately skipped reconcile as successful.
+        session.reconcile_deferred = True
+        return False
+
+    PeerSession.state = state
+    peer.reconcile = passive_poll
     main()
 
 
-def create_share(owner):
+def create_share(owner, *, wait_complete=False):
     paths = {f"bulk/entry-{i:04d}": f"manifest fixture {i}".encode() for i in range(514)}
     owner.start(10)
     share = owner.add("ab")
     (owner.share / "bulk").mkdir()
     for path, payload in paths.items():
         (owner.share / path).write_bytes(payload)
+    if wait_complete:
+        # The dedicated sender is a Rustle fixture; verify that its scanner
+        # has signed the entire directory before opening a target session.
+        # Otherwise the first root could contain a partial manifest and a
+        # later incremental fetch would correctly have different page sizes.
+        expected = dict.fromkeys((*paths, "bulk"), 1)
+        wait_for("complete source signed manifest", 25,
+                 lambda: signed_history_matches(owner, share["id"], expected))
     return share["read_key"], paths
 
 
@@ -118,6 +136,61 @@ def manifest_download_summary(receiver, fid, paths):
 
 class ManifestPageTests(DaemonTestCase):
     port_pairs = 4
+
+    @requires_version("v3", feature="selective-sync")
+    def test_selective_same_root_uses_availability_without_refetch(self):
+        # Only target-side diagnostics and state are asserted; the assisting
+        # owner can be any compatible client, including the native reference.
+        owner = self.start_node("availability-owner", command=self.peer_command)
+        target = self.start_node("availability-target", serve_args=("--verbose",))
+        share = owner.add("ab")
+        files = {"wanted.txt": b"selected later", "other.txt": b"stay unselected"}
+        for name, payload in files.items():
+            write(owner, name, payload)
+        fid = target.http("POST", "folders", {
+            "path": str(target.share), "secret": share["read_key"], "selectivesync": True,
+            "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
+        })["id"]
+        route = f"folders/{fid}"
+        target.connect(fid, owner)
+        wait_for("signed selective index", 25,
+                 lambda: signed_history_matches(target, fid, dict.fromkeys(files, 1)))
+        self.assertFalse(any((target.share / name).exists() for name in files))
+        target.stop()
+        def signed_rows():
+            return {path: (decode(entry)[b"main"], decode(entry)[b"sig"])
+                    for path, entry in saved_index(target, fid)}
+        before = signed_rows()
+        offset = target.log.stat().st_size
+        target.start(10)
+
+        def reconciles():
+            with target.log.open("rb") as log:
+                log.seek(offset)
+                return [line for line in log.read().decode(errors="replace").splitlines()
+                        if "Peer reconcile:" in line and "root_match=true" in line]
+
+        wait_for("same-root compact availability", 30, lambda: any(
+            "mode=availability fetched=0" in line for line in reconciles()))
+        wait_for("settled same-root idle reconciliation", 30, lambda: any(
+            "mode=idle fetched=0" in line for line in reconciles()))
+        self.assertEqual(signed_rows(), before)
+        self.assertFalse(any((target.share / name).exists() for name in files))
+        wanted = next(row for row in target.http("GET", route + "/files")["files"]
+                      if row["path"] == "wanted.txt")
+        target.http("PATCH", f"{route}/files/{wanted['id']}", {"download": True})
+        dest = target.share / "wanted.txt"
+        wait_for("new selection without a different root", 25,
+                 lambda: dest.is_file() and dest.read_bytes() == files["wanted.txt"])
+        self.assertEqual(signed_rows(), before)
+        self.assertFalse((target.share / "other.txt").exists())
+        self.assertTrue(reconciles())
+        self.assertTrue(all("fetched=0" in line for line in reconciles()))
+        # A changed signed root still requires normal authenticated metadata.
+        write(owner, "new.txt", b"new version")
+        wait_for("new signed entry", 25, lambda: signed_history_matches(
+            target, fid, dict.fromkeys((*files, "new.txt"), 1)))
+        self.assertFalse((target.share / "new.txt").exists())
 
     @requires_version("v2", feature="sync", peer_fixture="read-only directory wire client")
     def test_directory_query_budget_and_manifest_path_limits(self):
@@ -230,14 +303,15 @@ class ManifestPageTests(DaemonTestCase):
 
     @requires_version("v3", feature="selective-sync", peer_fixture="signed-manifest page writer")
     def test_large_signed_manifest_pages(self):
-        # Stock peers batch at 256; only this sender's test fixture forces wider pages.
+        # The dedicated passive sender serves authentic signed manifests at
+        # fixed page sizes; the target must actually pull and persist them.
         directory = str(Path(__file__).resolve().parent)
         bootstrap = (
             f"import sys; sys.path.insert(0, {directory!r}); "
             "from test_manifest_pages import serve_fixture; serve_fixture()"
         )
         owner = self.make_node("manifest-owner", command=rustle_spec([sys.executable, "-c", bootstrap]))
-        read_key, paths = create_share(owner)
+        read_key, paths = create_share(owner, wait_complete=True)
         sent = owner.root / "pages-sent"
         chosen = sorted(paths)[-1]
         expected_count = len(paths) + 1  # Include the signed directory entry.

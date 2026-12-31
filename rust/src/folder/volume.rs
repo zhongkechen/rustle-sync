@@ -20,12 +20,15 @@ const INTERNAL_NAMES: [&[u8]; 6] = [
     b"root_acl_entry",
 ];
 
+use crate::windows_names::windows_component_error;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct VolumeBehavior {
     pub(crate) case_insensitive: bool,
     pub(crate) unicode_normalizing: bool,
     pub(crate) utf8_only: bool,
     pub(crate) name_max: Option<usize>,
+    pub(crate) windows_names: bool,
 }
 
 impl VolumeBehavior {
@@ -77,8 +80,25 @@ impl VolumeBehavior {
         left.nfc().eq(right.nfc())
     }
 
+    pub(crate) fn unrepresentable_message(self, path: &[Vec<u8>]) -> Option<String> {
+        if self.windows_names {
+            let limit = self.name_max.unwrap_or(255).min(255);
+            for (index, part) in path.iter().enumerate() {
+                if let Some(reason) = windows_component_error(part, limit) {
+                    return Some(format!(
+                        "Cannot store Windows name: component {} ({reason}); signed remote entry retained",
+                        index + 1
+                    ));
+                }
+            }
+        } else if self.utf8_only && path.iter().any(|part| std::str::from_utf8(part).is_err()) {
+            return Some(unrepresentable_message(path));
+        }
+        None
+    }
+
     pub(crate) fn unrepresentable_path(self, path: &[Vec<u8>]) -> bool {
-        self.utf8_only && path.iter().any(|part| std::str::from_utf8(part).is_err())
+        self.unrepresentable_message(path).is_some()
     }
 
     /// F components are ASCII Base32, so compare their bytes with NAME_MAX.
@@ -127,6 +147,7 @@ pub(crate) fn detect_volume(root: &Path) -> VolumeBehavior {
             let _ = fs::remove_dir_all(&probe);
             VolumeBehavior {
                 name_max,
+                windows_names: cfg!(windows),
                 ..behavior
             }
         }
@@ -134,6 +155,7 @@ pub(crate) fn detect_volume(root: &Path) -> VolumeBehavior {
             let _ = fs::remove_dir_all(&probe);
             VolumeBehavior {
                 name_max,
+                windows_names: cfg!(windows),
                 ..VolumeBehavior::default()
             }
         }
@@ -166,6 +188,7 @@ fn probe_volume(probe: &Path) -> Result<VolumeBehavior> {
         unicode_normalizing,
         utf8_only,
         name_max: None,
+        windows_names: false,
     })
 }
 
@@ -234,6 +257,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_name_vectors() -> Result<()> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../resources/test-vectors/windows-names.json");
+        let vectors: serde_json::Value = serde_json::from_slice(&fs::read(fixture)?)?;
+        let volume = VolumeBehavior {
+            windows_names: true,
+            ..VolumeBehavior::default()
+        };
+        for case in vectors["components"].as_array().unwrap() {
+            let name = hex::decode(case["hex"].as_str().unwrap())?;
+            let reason = case["reason"].as_str();
+            assert_eq!(
+                windows_component_error(&name, 255),
+                reason,
+                "{}",
+                case["label"]
+            );
+            let path = vec![b"nested".to_vec(), name.clone()];
+            assert_eq!(volume.unrepresentable_path(&path), reason.is_some());
+            assert!(!VolumeBehavior::default().unrepresentable_path(&[name]));
+            if reason.is_some() {
+                assert!(volume
+                    .unrepresentable_message(&path)
+                    .unwrap()
+                    .contains("component 2"));
+            }
+        }
+        for case in vectors["aliases"].as_array().unwrap() {
+            let name = hex::decode(case["hex"].as_str().unwrap())?;
+            let behavior = VolumeBehavior {
+                case_insensitive: case["insensitive"].as_bool().unwrap(),
+                ..volume
+            };
+            assert_eq!(
+                behavior.reserved_alias(&name),
+                case["reserved"].as_bool().unwrap()
+            );
+        }
+        assert!(windows_component_error(b"abc", 2).is_some());
+        Ok(())
+    }
+
+    #[test]
     fn folding_matches_detected_volume_rules() {
         let sensitive = VolumeBehavior::default();
         assert!(!sensitive.equivalent(b"README.md", b"Readme.md"));
@@ -242,6 +308,7 @@ mod tests {
             unicode_normalizing: false,
             utf8_only: false,
             name_max: None,
+            windows_names: false,
         };
         assert!(insensitive.equivalent(b"README.md", b"Readme.md"));
         assert!(!insensitive.normalization_only(
@@ -253,6 +320,7 @@ mod tests {
             unicode_normalizing: true,
             utf8_only: true,
             name_max: None,
+            windows_names: false,
         };
         let nfc = "café.txt".nfc().collect::<String>();
         let nfd = "café.txt".nfd().collect::<String>();

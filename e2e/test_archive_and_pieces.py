@@ -389,8 +389,14 @@ class ArchiveAndPieceContractTests(DaemonTestCase):
         reader.connect(fid, owner)
         original = owner.share / "expired"
         replica = reader.share / original.name
-        original.write_bytes(b"managed old copy")
-        wait_for("file before deletion", 20, replica.is_file)
+        # Publish the complete fixture atomically and verify the replica's
+        # bytes before deleting. A file's existence alone can also describe
+        # an earlier empty/incomplete version; archiving it would not test
+        # retention of the intended payload.
+        payload = b"managed old copy"
+        write(owner, original.name, payload)
+        wait_for("complete file before deletion", 20,
+                 lambda: replica.is_file() and replica.read_bytes() == payload)
         original.unlink()
         wait_for("remote deletion", 20, lambda: not replica.exists())
         owner.stop()

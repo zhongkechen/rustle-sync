@@ -23,6 +23,7 @@ use crate::transfer::validate_info;
 
 pub(crate) mod database;
 pub(crate) mod portable;
+mod snapshot;
 
 pub(super) struct ReplicaEntry {
     wire: RelativePath,
@@ -59,14 +60,14 @@ pub fn offline_with_public_key(
     replica: &Path,
     output: &Path,
 ) -> Result<Restored> {
-    let key = ShareKey::parse(&fs::read_to_string(key_file)?)
+    let key = ShareKey::parse(&crate::startup_config::read_key_file(key_file)?)
         .context("expected a valid D or E share key")?;
     let encryption = key
         .encryption
         .context("offline decryption requires a D or E share key")?;
     let explicit_public = public_key_file
         .map(|file| {
-            let data = hex::decode(fs::read_to_string(file)?.trim())?;
+            let data = hex::decode(crate::startup_config::read_key_file(file)?.trim())?;
             key.verify_public(&data)
                 .context("public signing key does not match the replica share key")
         })

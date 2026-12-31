@@ -2,7 +2,7 @@
 
 English | [简体中文](cli.zh-CN.md)
 
-On Linux with Python 3.13 or later, install from the repository root:
+The `cli`, `decrypt`, and `migrate` subcommands work identically in both the Rust and Python executables on Linux and Apple Silicon macOS. Install a released package or binary from [Quick Start](../../docs/installation.md), or install the Python package from a repository checkout with Python 3.13 or later:
 
 ```sh
 python3 -m pip install ./python
@@ -63,8 +63,12 @@ The destination's parent must exist, and the destination must be new or empty.
 The command reads only local state, does not modify the replica, and only
 publishes the output directory after recovery succeeds. It restores live
 files and directories, including empty files, and relative symlinks that stay
-inside the output. It does not restore deleted versions, incomplete files or
-extended attributes. An F key alone cannot decrypt.
+inside the output. It does not restore deleted versions or incomplete files.
+Database-backed recovery from a Rustle Sync v1 SQLite database also restores
+supported extended attributes on filesystems that support them (reporting any
+skipped attributes when the destination filesystem does not); split-format
+database recovery and portable `.sync/Recovery` recovery skip extended
+attributes. An F key alone cannot decrypt.
 
 Recovery verifies each split index entry's Ed25519 manifest signature. A D key supplies
 the signing public key. For an E key with a split database, pass
@@ -92,6 +96,8 @@ A D or E key is required; the stored verification key must match that share.
 The command checks signatures, signed ciphertext piece hashes, local block
 digests and restored plaintext hashes. It refuses invalid selectors,
 signatures, missing blocks and corrupt data without publishing partial output.
+Portable recovery skips extended attributes; if you need them, retain the
+Rustle Sync state database and use database-backed recovery above.
 F authenticates individual signed entries, not their global inventory;
 an untrusted copy may omit records or replay older signed records or
 generations. Keep separate trusted backups of recovery generations.

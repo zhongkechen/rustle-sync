@@ -22,6 +22,7 @@ from .bandwidth import IO_CHUNK
 from .codec import decode, encode, frame, number, pack, sha, sha256, uint
 from .encrypted import keccak256
 from .identity import generate_peer_id
+from .process_bridge import process_bridge
 
 
 MODULUS = bytes.fromhex(
@@ -920,7 +921,7 @@ def open_share(wire, address, port, key, *, peer_id=None, verbose=True):
 def transport(address, port, network=None, *, relay_address=None):
     if network:
         internal = subprocess.check_output(
-            ["docker", "network", "inspect", "--format", "{{.Internal}}", network],
+            ["docker", "network", "inspect", "--format", "{{.Internal}}", "--", network],
             text=True,
         ).strip()
         if internal != "true":
@@ -935,17 +936,8 @@ def transport(address, port, network=None, *, relay_address=None):
             'exec 3<>/dev/tcp/$1/$2; cat <&3 & cat >&3',
             "relay", str(address), str(port),
         ])
-        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
-            try:
-                yield Wire(process.stdout, process.stdin)
-            finally:
-                with suppress(BrokenPipeError):
-                    process.stdin.close()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.terminate()
-                    process.wait(timeout=5)
+        with process_bridge(argv) as sock:
+            yield SocketWire(sock)
     else:
         if relay_address is not None:
             raise ValueError("A relay address requires an internal Docker network")
