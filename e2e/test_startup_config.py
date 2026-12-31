@@ -3,6 +3,7 @@
 """Startup accepts the same JSON types and names in either implementation."""
 
 import json
+import os
 import subprocess
 
 from client_adapters import LOOPBACK, cli_invocation
@@ -80,7 +81,23 @@ class StartupConfigTests(DaemonTestCase):
             max_parallel_peers=4, posix_fs_acl_mode=0, shared_folders=[],
             use_upnp=False, enable_dht=False, enable_utp=False,
         )
+        # Edit the fixture-generated configuration before launching the genuine
+        # daemon: BOM, CRLF, Unicode literals and config filename must survive.
+        launch = node.launch_command
+
+        def encoded_launch():
+            command = launch()
+            config = node.root / "config.json"
+            value = json.loads(config.read_text(encoding="utf-8"))
+            value["device_name"] = "设备 café"
+            path = node.root / "启动.jsonc"
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as out:
+                out.write(("\ufeff// 注释\r\n" + json.dumps(value, ensure_ascii=False)).encode("utf-8"))
+            command[command.index("--config") + 1] = str(path)
+            return command
+
+        node.launch_command = encoded_launch
         node.start(10)
         settings = node.http("GET", "client/settings")
-        self.assertEqual(settings["devicename"], "valid")
+        self.assertEqual(settings["devicename"], "设备 café")
         self.assertEqual(node.http("GET", "folders")["folders"], [])
