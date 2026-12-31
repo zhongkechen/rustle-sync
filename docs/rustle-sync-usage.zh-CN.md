@@ -136,6 +136,8 @@ CPU 为本进程占用，磁盘曲线为状态目录所在文件系统的占用�
 
 ## 使用管理 API
 
+参见[管理 HTTP API 参考](management-api.zh-CN.md)，了解路由、认证、响应约定和只读自动化示例。
+
 新建共享或生成新密钥时，不指定格式默认为 D/E/F。用 `version: 2` 指定 A/B，用 `version: 4` 指定 G/H。通过现有密钥或链接加入时沿用原格式。一次性文件发送仍默认 v4。`POST /api/v2/folders` 会以 HTTP 400 拒绝 `"master": true` 和提交的 M 密钥；创建或加入设备关联身份请使用 `POST /api/v2/master`。
 
 下例列举本机共享，需要 `curl`；若配置了认证，请按你的配置提供凭据：

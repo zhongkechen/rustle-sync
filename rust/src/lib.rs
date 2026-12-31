@@ -36,6 +36,7 @@ mod local_clock;
 mod management_http;
 #[cfg(unix)]
 mod peer;
+mod process_bridge;
 #[cfg_attr(windows, allow(dead_code))] // Windows daemon integration remains gated.
 mod process_metrics;
 #[cfg(unix)]
