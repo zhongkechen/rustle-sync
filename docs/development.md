@@ -178,7 +178,7 @@ cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --targ
 python -m unittest discover -s python/tests -p test_socket_binding.py -v
 ```
 
-The [Windows transport bridge check](../.github/workflows/windows-bridge.yml)
+The [Windows transport bridge check](../.github/workflows/windows-ci.yml)
 runs these unit tests, including exclusive binding, wrong-connector rejection,
 deadline, nonblocking reads, large transfer and half-close. The UDP tests use
 real IPv4 and IPv6 loopback datagrams in both directions on a single wildcard
@@ -211,7 +211,7 @@ for FIN. Standard Rust TLS handshake waits use one monotonic deadline;
 incoming waits observe pause/shutdown cancellation at least every 250 ms
 while idle.
 
-The [native socket-wait checks](../.github/workflows/windows-socket-wait.yml)
+The [native socket-wait checks](../.github/workflows/windows-ci.yml)
 exercise the production modules on real sockets: deadline, cancellation,
 unread data, abortive close, half-close, repeated connect/disconnect and
 two-way 2 MiB payloads with constrained buffers and slow reads. On native
@@ -227,6 +227,57 @@ both installed backends and Hub pass the shared TCP, uTP, Tracker and
 forced Relay tests, including verified actual transport, stalled peer
 shutdown and resource cleanup. The protected Docker child-pipe path and
 listener binding/advertised port policy are separate issues.
+
+### Direct CLI Docker process bridge foundation
+
+The Rust direct CLI's `--docker-network` relay now connects its Docker child
+stdio through the same private byte-stream abstraction. Python also forwards
+child pipes through a socket pair, rather than passing pipe handles to
+`select()` (which only accepts sockets on Windows). Both retain internal
+network inspection, `ubuntu:24.04`, and `--pull=never`; regular direct CLI
+commands do not require Docker. Closing the bridge shuts down the socket,
+terminates/reaps the direct child if necessary, and bounds forwarding-worker
+cleanup. Docker-engine container removal and inherited handles of external
+descendants are separate lifecycle concerns.
+
+The native Windows bridge workflow also runs a real child-process fixture
+for both production modules: binary echo over 1 MiB, stdin half-close,
+early exit, cancellation with pending output, and missing executable. The Linux
+CLI command-shim case validates signed listing and binary transfer against a
+real peer, not an actual Docker network. Full installed Windows CLI acceptance
+requires a Windows Docker CLI with a Linux container engine, locally available
+relay image, internal bridge and an isolated peer (see #234/#537). Neither
+the child fixture nor shim establishes Windows synchronization support.
+
+### Same-root selective reconciliation
+
+For ordinary A/B sessions, the two directions of availability are independent:
+a response's `prev_hash` is the last validated summary observed from that
+peer for the signed root, not an echo of its request. A changed local
+availability is sent back even if the peer omitted its unchanged bitlist.
+Only a complete, digest-checked bitlist with the correct root, record
+order and piece-count bounds is cached (64 peers, up to 128 KiB each per
+folder). A hash-only reply can reuse a validated summary for that peer and
+root; it cannot supply new counts. Unsupported or missing summaries use the
+existing signed manifest fallback.
+
+A standard B selective reader with the same signed root can reconcile
+availability without directory or file-manifest requests. With no unmet
+local demand, it neither clones nor reapplies old signed history; real
+piece offers still use the existing transfer path. New selections and
+concurrent root changes retain the normal installation and signed metadata
+checks. An unchanged notification is ignored only for a settled selective
+reader whose signed root, cached peer digest and local availability still
+match; changed or unknown hints wake synchronization. When a standard B reader has no selected paths, a per-folder, per-announced-root metadata
+import guard prevents several authenticated sessions from concurrently
+materializing changed-root manifests. A busy session closes its state
+exchange and retries normally, without recording a completed reconciliation;
+after the guard is acquired the prior local root is rechecked. The guard
+is released after the authenticated metadata import, or on any failure.
+Readers with selected paths and normal piece transfers are unaffected.
+This targets repeated allocation and concurrent metadata peaks, not all
+retained allocator pages. Other share types retain the existing
+reconciliation path. See #517 for allocator and long-idle measurements.
 
 ## End-to-end tests
 

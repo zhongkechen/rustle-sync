@@ -4,29 +4,32 @@ on:
   push:
     branches: [master]
     paths:
-      - 'python/rustle_sync/windows_watch.py'
-      - 'python/rustle_sync/watch.py'
-      - 'python/rustle_sync/daemon.py'
-      - 'python/tests/test_windows_watch.py'
-      - 'python/rustle_sync/windows_stream_policy.py'
-      - 'python/tests/test_windows_stream_policy.py'
-      - 'rust/src/windows_stream_policy.rs'
-      - 'rust/src/windows-stream-policy.tsv'
-      - 'resources/test-vectors/windows-stream-policy.tsv'
       - '.github/workflows/windows-ci.yml'
+      - 'e2e/client_adapters.py'
+      - 'e2e/platform/**'
+      - 'e2e/process_control.py'
+      - 'e2e/test_management_workers.py'
+      - 'e2e/tests/fixtures/windows_shutdown_probe.rs'
+      - 'e2e/tests/test_process_control.py'
+      - 'e2e/windows-snapshot-probe/**'
+      - 'packaging/windows/**'
+      - 'python/**'
+      - 'resources/**'
+      - 'rust/**'
   pull_request:
-    branches: [master]
     paths:
-      - 'python/rustle_sync/windows_watch.py'
-      - 'python/rustle_sync/watch.py'
-      - 'python/rustle_sync/daemon.py'
-      - 'python/tests/test_windows_watch.py'
-      - 'python/rustle_sync/windows_stream_policy.py'
-      - 'python/tests/test_windows_stream_policy.py'
-      - 'rust/src/windows_stream_policy.rs'
-      - 'rust/src/windows-stream-policy.tsv'
-      - 'resources/test-vectors/windows-stream-policy.tsv'
       - '.github/workflows/windows-ci.yml'
+      - 'e2e/client_adapters.py'
+      - 'e2e/platform/**'
+      - 'e2e/process_control.py'
+      - 'e2e/test_management_workers.py'
+      - 'e2e/tests/fixtures/windows_shutdown_probe.rs'
+      - 'e2e/tests/test_process_control.py'
+      - 'e2e/windows-snapshot-probe/**'
+      - 'packaging/windows/**'
+      - 'python/**'
+      - 'resources/**'
+      - 'rust/**'
   workflow_dispatch:
 
 permissions:
@@ -87,3 +90,274 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP\windows-stream-policy.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  rust-native-watch:
+    name: Native Rust recursive Windows watcher
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile production watcher module with the native MSVC toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run stable-x86_64-pc-windows-msvc rustc -vV
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run stable-x86_64-pc-windows-msvc rustc --edition=2021 --test rust/src/daemon/watch/windows.rs -o "$env:RUNNER_TEMP/rustle-watch-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run native NTFS notification, overflow and cancellation checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
+          $drive = [IO.Path]::GetPathRoot($env:TEMP).Substring(0, 1)
+          $volume = Get-Volume -DriveLetter $drive
+          if ($volume.FileSystemType -ne 'NTFS') { throw 'Native watcher tests require an actual NTFS volume' }
+          & "$env:RUNNER_TEMP/rustle-watch-tests.exe" --test-threads=1
+          exit $LASTEXITCODE
+
+  python-wheel:
+    name: Windows x64 / installed Python ${{ matrix.python }} wheel bootstrap
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: x64
+      - name: Check source versions
+        shell: pwsh
+        run: python packaging/check_release_version.py
+      - name: Build and inspect installed wheel
+        shell: pwsh
+        run: ./packaging/windows/test_python_wheel.ps1
+
+  rust-cli:
+    name: Windows x64 / MSVC Rust CLI bootstrap
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Check source versions
+        shell: pwsh
+        run: python packaging/check_release_version.py
+      - name: Build and inspect native MSVC executable
+        shell: pwsh
+        run: |
+          $validateZip = $env:GITHUB_EVENT_NAME -eq 'pull_request'
+          ./packaging/windows/test_rust_cli.ps1 -ValidateDevelopmentZip:$validateZip
+
+  native-bridge:
+    name: WinSock bridge / Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test production bridge, TCP and UDP modules
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run stable-x86_64-pc-windows-msvc rustc --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run stable-x86_64-pc-windows-msvc cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --target x86_64-pc-windows-msvc
+          exit $LASTEXITCODE
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Test the production Python process bridge
+        shell: pwsh
+        run: python -m unittest discover -s python/tests -p test_process_bridge.py -v
+
+  native-python-bindings:
+    name: WinSock Python listeners / ${{ matrix.python }} / Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test production Python listener bindings
+        shell: pwsh
+        run: |
+          python -m unittest discover -s python/tests -p test_socket_binding.py -v
+          exit $LASTEXITCODE
+
+  local-clock:
+    name: Native Windows weekly rule clock foundation
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Test native Windows clock and local rule selection
+        shell: pwsh
+        run: |
+          Get-TimeZone | Format-List Id, DisplayName, SupportsDaylightSavingTime
+          rustup run stable rustc --edition=2021 --test rust/src/local_clock.rs -o "$env:RUNNER_TEMP/local-clock-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP/local-clock-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python python/tests/test_schedule.py
+
+  console-shutdown:
+    name: Native console shutdown and launcher (Python ${{ matrix.version }})
+    runs-on: windows-2025
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.version }}
+      - name: Test native Windows console shutdown
+        shell: pwsh
+        run: |
+          python -c "import platform,sys; assert sys.platform == 'win32' and platform.machine() == 'AMD64'; print(sys.version)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s e2e/tests -p test_process_control.py -v
+      - name: Test directly launched daemon ownership foundation
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "Rustle launcher lifecycle ${{ matrix.version }}"
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $env:RUSTLE_LAUNCHER_TEST_ROOT = $root
+          $env:RUSTLE_LAUNCHER_TEST_PROBE = Join-Path $root "launcher probe.exe"
+          $test = Join-Path $root "launcher lifecycle tests.exe"
+          rustc --edition 2021 --target=x86_64-pc-windows-msvc packaging/windows/launcher_probe.rs -o $env:RUSTLE_LAUNCHER_TEST_PROBE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --edition 2021 --target=x86_64-pc-windows-msvc --test packaging/windows/launcher_lifecycle.rs -o $test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $test --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Independently inspect the generated ACL with Windows' managed API.
+          $file = Join-Path $root 'private-webui\other-profile\webui.json'
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl = Get-Acl -LiteralPath $file
+          $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+          if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid -or
+              $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid -or $rules[0].IsInherited -or
+              $rules[0].AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) {
+              throw 'Generated Web UI configuration ACL is not private'
+          }
+
+  stopped-snapshot:
+    name: Native Windows stopped SQLite snapshot
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Test actual Python SQLite on a stopped snapshot
+        run: python -m unittest discover -s python/tests -p test_stopped_snapshot.py
+      - name: Test actual Rust SQLite (same source as migrate and decrypt)
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --locked --manifest-path e2e/windows-snapshot-probe/Cargo.toml
+
+  storage-primitives:
+    name: Native x64 lock and identity
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Compile the actual storage primitives, not the incomplete daemon
+        shell: pwsh
+        run: |
+          rustup run stable rustc --version
+          rustup run stable rustc --edition=2021 --target x86_64-pc-windows-msvc e2e/platform/windows_storage_probe.rs -o "$env:RUNNER_TEMP/storage-probe.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Cross-language lock, native NTFS identity and source sharing
+        shell: pwsh
+        run: |
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
+          $drive = (Get-Item $env:RUNNER_TEMP).PSDrive.Name
+          $volume = Get-Volume -DriveLetter $drive
+          if ($volume.FileSystem -ne 'NTFS') { throw "Storage probe requires NTFS" }
+          python e2e/platform/test_storage_primitives.py --rust-probe "$env:RUNNER_TEMP/storage-probe.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  native-rust-socket-wait:
+    name: Native Rust socket wait / Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the production modules on MSVC
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run stable-x86_64-pc-windows-msvc cargo test --locked --manifest-path rust/platform-tests/socket-wait/Cargo.toml --target x86_64-pc-windows-msvc
+          exit $LASTEXITCODE
+
+  native-python-socket-wait:
+    name: Native Python socket wait / Windows x64 (${{ matrix.version }})
+    runs-on: windows-2025
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.version }}
+          architecture: x64
+      - name: Test real connected sockets using the production module
+        run: python -m unittest discover -s python/tests -p test_socket_wait.py -v
