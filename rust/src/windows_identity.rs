@@ -54,6 +54,31 @@ pub(crate) fn source_policy(attributes: u32, tag: u32) -> &'static str {
     }
 }
 
+/// Canonical, lossless local NTFS root observation token. Unlike v1 file
+/// fingerprints, this retains all 128 bits of the directory ID. No path or
+/// drive letter is stored. This is not a share marker or authorization.
+pub(crate) fn root_token(guid: &str, volume: u64, id: [u8; 16]) -> io::Result<String> {
+    if guid.len() != 36
+        || !guid.bytes().enumerate().all(|(n, b)| {
+            if [8, 13, 18, 23].contains(&n) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+        || guid.bytes().all(|b| b == b'0' || b == b'-')
+        || volume == 0
+        || id == [0; 16]
+    {
+        return Err(invalid("invalid Windows root identity"));
+    }
+    let hex_id: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!(
+        "{}:{volume:016x}:{hex_id}",
+        guid.to_ascii_lowercase()
+    ))
+}
+
 #[cfg(windows)]
 mod native {
     use super::{invalid, source_policy};
@@ -61,7 +86,9 @@ mod native {
     use std::fs::File;
     use std::io;
     use std::mem::size_of;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
 
     #[repr(C)]
     #[derive(Default)]
@@ -99,6 +126,22 @@ mod native {
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetFinalPathNameByHandleW(
+            handle: *mut c_void,
+            path: *mut u16,
+            length: u32,
+            flags: u32,
+        ) -> u32;
+        fn GetVolumeInformationByHandleW(
+            handle: *mut c_void,
+            volume_name: *mut u16,
+            volume_name_size: u32,
+            serial: *mut u32,
+            max_component: *mut u32,
+            filesystem_flags: *mut u32,
+            filesystem_name: *mut u16,
+            filesystem_name_size: u32,
+        ) -> i32;
         fn GetFileType(handle: *mut c_void) -> u32;
         fn GetFileInformationByHandleEx(
             handle: *mut c_void,
@@ -181,6 +224,114 @@ mod native {
         })
     }
 
+    fn volume_guid(file: &File) -> io::Result<String> {
+        // VOLUME_NAME_GUID | FILE_NAME_OPENED. The volume must be available
+        // through a local volume GUID, not a remote redirector or drive alias.
+        let mut buffer = vec![0u16; 32768];
+        // SAFETY: buffer and the owned handle are valid for the whole call.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                9,
+            )
+        } as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length >= buffer.len() {
+            return Err(invalid("Windows root path exceeds native bound"));
+        }
+        // Only decode the ASCII volume prefix, not the possibly non-Unicode path.
+        let prefix: &[u16] = &[92, 92, 63, 92, 86, 111, 108, 117, 109, 101, 123];
+        if !buffer[..length].starts_with(prefix)
+            || length < 49
+            || buffer[47] != 125
+            || buffer[48] != 92
+        {
+            return Err(invalid("expected local Windows volume GUID"));
+        }
+        String::from_utf16(&buffer[11..47]).map_err(|_| invalid("invalid Windows volume GUID"))
+    }
+
+    fn require_ntfs(file: &File) -> io::Result<()> {
+        let mut name = [0u16; 32];
+        // SAFETY: the owned handle and output buffer are valid; other
+        // optional outputs are not requested.
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(
+                file.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if name[..5] != [78, 84, 70, 83, 0] {
+            return Err(invalid("expected local NTFS Windows volume"));
+        }
+        Ok(())
+    }
+
+    fn directory_token(file: &File) -> io::Result<String> {
+        let tag: FileAttributeTagInfo = query(file, 9)?;
+        enforce_policy(tag.attributes, tag.tag)?;
+        let basic: FileBasicInfo = query(file, 0)?;
+        enforce_policy(basic.attributes, tag.tag)?;
+        let standard: FileStandardInfo = query(file, 1)?;
+        if basic.attributes & 0x10 == 0
+            || standard.directory == 0
+            || standard.delete_pending != 0
+            || standard.links == 0
+        {
+            return Err(invalid("expected available ordinary Windows directory"));
+        }
+        let identity: FileIdInfo = query(file, 18)?;
+        require_ntfs(file)?;
+        let guid = volume_guid(file)?;
+        let after: FileAttributeTagInfo = query(file, 9)?;
+        enforce_policy(after.attributes, after.tag)?;
+        super::root_token(&guid, identity.volume, identity.id)
+    }
+
+    /// Opens the terminal directory without following a reparse point or
+    /// recalling provider data. Returns the pinned handle with its identity;
+    /// closing it ends rename/delete protection. This does not validate
+    /// ancestors or the registered .sync/ID marker.
+    pub(crate) fn open_root(path: &Path, expected: Option<&str>) -> io::Result<(File, String)> {
+        if !path.is_absolute() {
+            return Err(invalid("expected absolute Windows root path"));
+        }
+        let file = std::fs::OpenOptions::new()
+            // Attribute-only opens do not enforce share restrictions; request
+            // FILE_LIST_DIRECTORY without enumerating, so deny-delete is real.
+            .access_mode(0x81) // FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY
+            .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE, deny delete
+            .custom_flags(0x02000000 | 0x00200000 | 0x00100000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT | OPEN_NO_RECALL
+            .open(path)?;
+        // SAFETY: the owned file handle remains valid.
+        if unsafe { GetFileType(file.as_raw_handle()) } != 1 {
+            return Err(invalid("expected Windows disk directory"));
+        }
+        let first = directory_token(&file)?;
+        if first != directory_token(&file)? {
+            return Err(invalid("Windows root changed while being observed"));
+        }
+        if expected.is_some_and(|registered| registered != first) {
+            return Err(invalid(
+                "Windows root identity changed; preserve existing state",
+            ));
+        }
+        Ok((file, first))
+    }
+
     /// Observe a pinned disk handle. This does not prove trusted traversal or
     /// root identity. Never use it alone to publish, replace or infer deletion.
     pub(crate) fn observe_file(file: &File) -> io::Result<Observation> {
@@ -197,4 +348,4 @@ mod native {
 }
 
 #[cfg(windows)]
-pub(crate) use native::{observe_file, Observation};
+pub(crate) use native::{observe_file, open_root, Observation};
