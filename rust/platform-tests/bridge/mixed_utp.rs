@@ -71,7 +71,7 @@ fn exchange(mut stream: BridgeStream, initiator: bool) {
     }
 }
 
-struct Python(Child);
+struct Python(Child, mpsc::Receiver<String>);
 impl Drop for Python {
     fn drop(&mut self) {
         if self.0.try_wait().ok().flatten().is_some() {
@@ -106,25 +106,29 @@ impl Python {
                 "python3".into()
             }
         });
+        let (tx, rx) = mpsc::channel();
         let mut child = Self(
             Command::new(python)
                 .arg(script)
                 .arg(direction)
                 .arg(rust_port.to_string())
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
                 .spawn()
                 .unwrap(),
+            rx,
         );
-        let (tx, rx) = mpsc::channel();
         let stdout = child.0.stdout.take().unwrap();
         thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let _ = tx.send(line);
+            for line in BufReader::new(stdout).lines() {
+                if tx.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
         });
-        let line = rx
+        let line = child
+            .1
             .recv_timeout(TIMEOUT)
             .expect("Python endpoint did not become ready");
         let port = line.strip_prefix("PORT ").unwrap().trim().parse().unwrap();
@@ -132,7 +136,22 @@ impl Python {
         (child, port)
     }
 
-    fn wait(mut self) {
+    fn wait_drained(&self) {
+        let line = self
+            .1
+            .recv_timeout(TIMEOUT)
+            .expect("Python endpoint did not drain its connections");
+        assert_eq!(line, "DRAINED");
+    }
+
+    fn release_and_wait(mut self) {
+        // The Python UDP socket must remain bound until Rust's receive loop
+        // exits: closing it while Rust sends final ACK/RESET datagrams can
+        // surface an asynchronous ICMP port-unreachable as WSAECONNRESET.
+        // Coordinate endpoint teardown rather than accepting a socket error.
+        let mut stdin = self.0.stdin.take().unwrap();
+        stdin.write_all(b"RELEASE\n").unwrap();
+        drop(stdin);
         let deadline = Instant::now() + TIMEOUT;
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
@@ -158,7 +177,7 @@ fn run(
     thread::spawn(move || endpoint.run_until_idle(incoming, TIMEOUT))
 }
 
-fn finish(endpoint: Arc<utp::Endpoint>, worker: thread::JoinHandle<anyhow::Result<()>>) {
+fn finish(endpoint: &Arc<utp::Endpoint>, worker: thread::JoinHandle<anyhow::Result<()>>) {
     let port = endpoint.port();
     // Allow the worker's bounded idle timeout to close naturally; verify
     // shutdown error is the configured bounded timeout, not silent success.
@@ -205,9 +224,10 @@ fn python_to_rust_native_utp_both_families() {
         exchange(stream, false);
         eprintln!("Python initiator: {host} bidirectional payload and FIN verified");
     }
-    peer.wait();
-    eprintln!("Python initiator exited; waiting for Rust idle receiver");
-    finish(endpoint, worker);
+    peer.wait_drained();
+    eprintln!("Python initiator drained; waiting for Rust idle receiver");
+    finish(&endpoint, worker);
+    peer.release_and_wait();
 }
 
 #[test]
@@ -222,7 +242,8 @@ fn rust_to_python_native_utp_both_families() {
         exchange(stream, true);
         eprintln!("Rust initiator: {host} bidirectional payload and FIN verified");
     }
-    peer.wait();
-    eprintln!("Python responder exited; waiting for Rust idle receiver");
-    finish(endpoint, worker);
+    peer.wait_drained();
+    eprintln!("Python responder drained; waiting for Rust idle receiver");
+    finish(&endpoint, worker);
+    peer.release_and_wait();
 }

@@ -85,6 +85,11 @@ def main(direction, rust_port):
                 time.sleep(0.02)
             else:
                 raise TimeoutError("uTP connection did not close cleanly")
+            # Both sides must verify clean link shutdown before either
+            # UDP socket closes. Rust owns the idle receive deadline and
+            # bounds this child's lifetime, including a missing RELEASE.
+            print("DRAINED", flush=True)
+            assert sys.stdin.readline() == "RELEASE\n", "Rust endpoint did not release"
         finally:
             endpoint.close()
 
