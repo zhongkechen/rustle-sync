@@ -34,6 +34,7 @@ mod links;
 mod local_clock;
 #[cfg(unix)]
 mod management_http;
+mod os_random;
 #[cfg(unix)]
 mod peer;
 mod process_bridge;
@@ -55,7 +56,7 @@ mod transfer;
 #[cfg(unix)]
 mod udp_limits;
 mod udp_listener;
-#[cfg(unix)]
+#[cfg_attr(windows, allow(dead_code))] // Transport foundation; daemon remains gated.
 mod utp;
 #[cfg(windows)]
 mod windows_adapters;

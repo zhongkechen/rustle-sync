@@ -13,5 +13,16 @@ mod udp_listener;
 mod tcp_listener;
 
 #[cfg(test)]
+mod mixed_utp;
+#[cfg(test)]
+#[path = "../../src/os_random.rs"]
+mod os_random;
+#[cfg(test)]
+#[path = "../../src/socket_wait.rs"]
+mod socket_wait;
+#[cfg(test)]
+#[path = "../../src/utp.rs"]
+mod utp;
+#[cfg(test)]
 #[path = "../../src/windows_adapters.rs"]
 mod windows_adapters;
