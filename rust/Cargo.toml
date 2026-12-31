@@ -55,7 +55,7 @@ zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 socket2 = { version = "0.6.7", features = ["all"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }
 openssl = { version = "0.10.82", features = ["vendored"], optional = true }
 openssl-sys = { version = "0.9", optional = true }
 rusqlite = { version = "0.44", features = ["bundled"], optional = true }

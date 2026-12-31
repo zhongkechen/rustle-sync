@@ -58,6 +58,8 @@ mod udp_listener;
 #[cfg(unix)]
 mod utp;
 #[cfg(windows)]
+mod windows_adapters;
+#[cfg(windows)]
 #[allow(dead_code)]
 mod windows_browse;
 #[cfg(windows)]

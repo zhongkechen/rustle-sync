@@ -184,5 +184,53 @@ class ListenerBindingTests(unittest.TestCase):
                             self.assertEqual(udp.recvfrom(32), (b"separate", source.getsockname()))
 
 
+
+# Real IP Helper inventory, tested without requiring the full native daemon.
+from ipaddress import ip_address
+
+adapter_spec = importlib.util.spec_from_file_location(
+    "windows_adapters", Path(__file__).resolve().parents[1] / "rustle_sync" / "windows_adapters.py",
+)
+adapters = importlib.util.module_from_spec(adapter_spec)
+adapter_spec.loader.exec_module(adapters)
+
+
+class AdapterInventoryTests(unittest.TestCase):
+    def test_deterministic_selection_and_route_precedence(self):
+        def addr(address, prefix, index, name):
+            return adapters.Address(ip_address(address), prefix, index,
+                                    index if address.startswith("fe80:") else 0,
+                                    name, f"adapter-{index}")
+        addresses = [addr("192.0.2.10", 24, 4, "网络"), addr("192.0.2.2", 24, 4, "网络"),
+                     addr("fe80::1", 64, 4, "网络"), addr("fe80::1", 64, 8, "Other")]
+        result = adapters.select(addresses, "网络", False)
+        self.assertEqual(result.address, ip_address("192.0.2.2"))
+        self.assertEqual(result.broadcast(), ip_address("192.0.2.255"))
+        self.assertEqual(adapters.select(addresses, "fe80::1%Other", True).scope, 8)
+        for value in ("fe80::1", "fe80::1%99", "missing"):
+            self.assertIsNone(adapters.select(addresses, value, True))
+        routes = [adapters.Route(1, 99, ip_address("203.0.113.1")),
+                  adapters.Route(20, 4, ip_address("192.0.2.1"))]
+        self.assertEqual(adapters.gateway(routes, addresses), ip_address("192.0.2.1"))
+        self.assertIsNone(adapters.gateway(routes, addresses, index=99))
+        self.assertEqual(adapters.gateway([], [], explicit=ip_address("198.51.100.1")),
+                         ip_address("198.51.100.1"))
+
+    if os.name == "nt":
+        def test_native_inventory_contains_bindable_loopback(self):
+            addresses = adapters.addresses()
+            for host, family in [("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6)]:
+                with self.subTest(host=host):
+                    address = adapters.select(addresses, host, family == socket.AF_INET6)
+                    self.assertIsNotNone(address)
+                    self.assertTrue(address.index and address.name and address.id)
+                    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                        sock.bind((host, 0))
+            self.assertTrue(all(a.prefix <= a.address.max_prefixlen for a in addresses))
+            routes = adapters.routes()
+            gateway = adapters.gateway(routes, addresses)
+            if gateway is not None:
+                self.assertIn(gateway, [r.gateway for r in routes])
+
 if __name__ == "__main__":
     unittest.main()

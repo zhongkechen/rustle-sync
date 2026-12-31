@@ -11,3 +11,7 @@ mod udp_listener;
 #[cfg(test)]
 #[path = "../../src/tcp_listener.rs"]
 mod tcp_listener;
+
+#[cfg(test)]
+#[path = "../../src/windows_adapters.rs"]
+mod windows_adapters;
