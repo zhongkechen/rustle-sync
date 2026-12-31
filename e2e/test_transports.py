@@ -2,7 +2,9 @@
 
 """Transfer files over independently configured transport and discovery paths."""
 
+import hashlib
 import socket
+from threading import Event, Lock, Thread
 import time
 
 from client_adapters import LOOPBACK
@@ -189,6 +191,109 @@ class TransportTests(DaemonTestCase):
         self.expect_file(sender, "reply.txt", b"uTP upload")
         wait_for("public peer status to report uTP", 10,
                  lambda: self.online_transports(receiver, follower["id"]) == {"utp"})
+
+    @requires_version("v2", feature="transport")
+    def test_utp_recovers_through_loss_and_reordering(self):
+        # The only route is a real UDP proxy. Both endpoints run the selected
+        # implementations (no protocol substitute or TCP/relay fallback).
+        settings = {"enable_utp": True, "tunnel_protocols": ["utp"],
+                    "lan_discovery": False, "enable_dht": False}
+        source = self.start_node("lossy-utp-source", command=self.peer_command, **settings)
+        target = self.start_node("lossy-utp-target", **settings)
+        owner = source.add("ab")
+        joined = target.add("ab", owner["key"])
+        proxy = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        proxy.bind((LOOPBACK, 0))
+        proxy.settimeout(0.02)
+        stopping = Event()
+        lock = Lock()
+        source_address = (LOOPBACK, source.peer_port)
+        target_address = (LOOPBACK, target.peer_port)
+        # Three dropped DATA packets and two reversed pairs in each direction.
+        # Identify every dropped datagram by connection ID and sequence so a
+        # fresh connection cannot masquerade as retransmission recovery.
+        stats = {
+            address: {"seen": set(), "dropped": set(), "recovered": set(),
+                      "held": None, "reordered": 0}
+            for address in (source_address, target_address)
+        }
+
+        def forward():
+            while not stopping.is_set():
+                try:
+                    data, sender = proxy.recvfrom(4096)
+                except TimeoutError:
+                    data = None
+                with lock:
+                    now = time.monotonic()
+                    # Never strand a held packet if the sender temporarily
+                    # runs out of congestion window. Retry reordering later.
+                    for address, state in stats.items():
+                        if state["held"] is not None and now >= state["held"][1]:
+                            destination = target_address if address == source_address else source_address
+                            proxy.sendto(state["held"][0], destination)
+                            state["held"] = None
+                    if data is None or sender not in stats:
+                        continue
+                    destination = target_address if sender == source_address else source_address
+                    state = stats[sender]
+                    # uTP v1 DATA, full payload (avoid SYN/FIN and initial
+                    # short handshake messages). Parse only the fixed header.
+                    if len(data) > 1000 and data[0] == 1:
+                        identity = (data[2:4], int.from_bytes(data[16:18], "big"))
+                        if identity in state["dropped"]:
+                            state["recovered"].add(identity)
+                        elif identity not in state["seen"]:
+                            state["seen"].add(identity)
+                            if len(state["seen"]) in (5, 21, 37):
+                                state["dropped"].add(identity)
+                                continue
+                            if len(state["seen"]) >= 7 and state["reordered"] < 2:
+                                if state["held"] is None:
+                                    state["held"] = (data, now + 0.06, identity)
+                                    continue
+                                held, _, held_id = state["held"]
+                                # The later sequence must belong to the same
+                                # uTP stream for this to be wire reordering.
+                                if (held_id[0] == identity[0]
+                                        and 0 < ((identity[1] - held_id[1]) & 0xffff) < 512):
+                                    state["held"] = None
+                                    proxy.sendto(data, destination)
+                                    proxy.sendto(held, destination)
+                                    state["reordered"] += 1
+                                else:
+                                    proxy.sendto(held, destination)
+                                    state["held"] = (data, now + 0.06, identity)
+                                continue
+                    proxy.sendto(data, destination)
+
+        thread = Thread(target=forward, daemon=True)
+        thread.start()
+
+        def cleanup():
+            stopping.set()
+            thread.join(timeout=2)
+            proxy.close()
+
+        self.addCleanup(cleanup)
+        route = f"folders/{joined['id']}/knownhosts"
+        target.http("POST", route, {"host": LOOPBACK, "port": proxy.getsockname()[1]})
+        download = hashlib.shake_256(b"utp loss download").digest(256 * 1024 + 19)
+        upload = hashlib.shake_256(b"utp loss upload").digest(256 * 1024 + 37)
+        write(source, "loss-download.bin", download)
+        self.expect_file(target, "loss-download.bin", download)
+        write(target, "loss-upload.bin", upload)
+        self.expect_file(source, "loss-upload.bin", upload)
+        wait_for("uTP authenticated after degraded transfers", 10,
+                 lambda: self.online_transports(target, joined["id"]) == {"utp"})
+        with lock:
+            for name, address in (("download", source_address), ("upload", target_address)):
+                state = stats[address]
+                self.assertEqual(len(state["dropped"]), 3, f"{name}: incomplete loss injection")
+                self.assertEqual(state["recovered"], state["dropped"],
+                                 f"{name}: original sequence never retransmitted")
+                self.assertEqual(state["reordered"], 2, f"{name}: incomplete reverse-order delivery")
+                print(f"uTP {name}: 3 lost sequences retransmitted, 2 pairs reordered", flush=True)
 
     @requires_version("rustle", feature="discovery")
     def test_dht_only_discovery_transfers_without_known_hosts(self):

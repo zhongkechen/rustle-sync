@@ -21,7 +21,8 @@ from rustle_sync.relay import OP_DATA
 from rustle_sync.store import Store
 from rustle_sync.utp import (
     EXT_NONE, EXT_SACK, ST_DATA, ST_FIN, ST_RESET, ST_STATE, ST_SYN,
-    UTP_HEADER_SIZE, UtpEndpoint, _seq_diff, pack_utp_packet, unpack_utp_packet,
+    CS_CONNECTED, UTP_HEADER_SIZE, UTP_MAX_TRANSMISSIONS, UTP_MSS, UTP_RECV_WINDOW,
+    UtpEndpoint, UtpPacket, _InflightPacket, _UtpConn, _seq_diff, pack_utp_packet, unpack_utp_packet,
 )
 
 
@@ -190,6 +191,56 @@ class UtpAndHolePunchTests(unittest.TestCase):
         self.assertEqual(len(pack_utp_packet(ST_SYN, 7, 0, 0, 0, 1, 0)), UTP_HEADER_SIZE)
         self.assertIsNone(unpack_utp_packet(b"too-short"))
         self.assertIsNone(unpack_utp_packet(b"\x02" + bytes(19)))  # version 2 rejected
+
+    def test_sack_credit_wrap_and_fast_retransmit_match_rust(self):
+        # Real UDP observation of the shared acknowledgement rules, without
+        # any sleep-based assumptions about the fast-retransmit deadline.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(0.1)
+            endpoint = UtpEndpoint(("127.0.0.1", 0), enable_ipv6=False)
+            app, bridge = socket.socketpair()
+            try:
+                now = time.monotonic()
+                conn = _UtpConn(receiver.getsockname(), 7, 8, bridge, CS_CONNECTED,
+                                3, 0, Event())
+                for offset in range(5):
+                    seq = (65534 + offset) & 0xffff
+                    conn.inflight[seq] = _InflightPacket(
+                        seq, ST_DATA, 7, bytes([offset]) * UTP_MSS, now)
+
+                def ack(seq, sack, elapsed):
+                    packet = UtpPacket(ST_STATE, 1, 8, 0, 10_000, UTP_RECV_WINDOW,
+                                       10, seq, sack=sack)
+                    endpoint._handle_ack(conn, packet, now + elapsed)
+
+                # Future/stale ACKs may not release packets or manufacture
+                # three SACKs. Then three genuine SACKs trigger fast recovery.
+                ack(3, b"\xff", 0.08)
+                ack(65532, b"\xff", 0.08)
+                self.assertEqual(len(conn.inflight), 5)
+                self.assertFalse(any(p.sacked for p in conn.inflight.values()))
+                ack(65533, b"\x07\x00\x00\x00", 0.08)
+                outgoing = unpack_utp_packet(receiver.recv(4096))
+                self.assertEqual((outgoing.seq_nr, outgoing.payload), (65534, bytes(UTP_MSS)))
+                self.assertEqual(len(conn.inflight), 5)
+                self.assertEqual(conn.inflight_bytes(), 2 * UTP_MSS)
+                credited = (conn.cwnd, conn.srtt, conn.rttvar)
+                ack(65533, b"\x07\x00\x00\x00", 0.081)
+                self.assertEqual((conn.cwnd, conn.srtt, conn.rttvar), credited)
+                ack(1, b"", 0.09)
+                self.assertEqual(list(conn.inflight), [2])
+                self.assertEqual((conn.srtt, conn.rttvar), credited[1:])
+                self.assertEqual(conn.cwnd, credited[0] + 3000 * UTP_MSS // credited[0])
+                conn.inflight[2].transmissions = UTP_MAX_TRANSMISSIONS
+                for _ in range(3):
+                    ack(1, b"", 0.2)
+                with self.assertRaises(TimeoutError):
+                    receiver.recv(4096)
+            finally:
+                endpoint.close()
+                app.close()
+                bridge.close()
 
     def test_utp_stream_recovers_from_packet_loss_and_reordering(self):
         received = bytearray()

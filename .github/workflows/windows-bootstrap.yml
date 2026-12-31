@@ -10,8 +10,7 @@ on:
       - 'rust/**'
       - 'resources/**'
   pull_request:
-    # Run the Windows bootstrap and ZIP checks on their open stack bases.
-    branches: [master, windows/python-wheel-bootstrap, windows/rust-msvc-bootstrap]
+    branches: [master, windows/rust-msvc-bootstrap]
     paths:
       - '.github/workflows/windows-bootstrap.yml'
       - 'packaging/windows/**'
