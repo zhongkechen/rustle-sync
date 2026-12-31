@@ -1218,14 +1218,22 @@ mod tests {
         let member_id = Identity::create(b"member")?;
         let outsider_id = Identity::create(b"outsider")?;
         let identity = member_id.public();
+        let owner = test_owner(volume.path().to_owned())?;
+        // Persist the real versioned owner record, including its authenticated ACL.
         db.execute(
             "INSERT INTO advanced_shares VALUES ('share', ?1)",
             rusqlite::params![encode(&dict([
+                ("protocol", bytes("advanced")),
+                ("version", Value::Int(1)),
+                ("identity", owner.identity.private_pkcs8()?),
+                ("owner", Value::Int(1)),
+                ("root", bytes(owner.root.to_der()?)),
+                ("access", bytes(owner.access.to_der()?)),
                 (
                     "acl",
                     dict([
-                        ("entries", Value::List(Vec::new())),
-                        ("hash", bytes([0u8; 20])),
+                        ("entries", Value::List(owner.records())),
+                        ("hash", bytes(owner.hash())),
                     ]),
                 ),
                 (
@@ -1234,7 +1242,7 @@ mod tests {
                 ),
             ]))],
         )?;
-        let owner = test_owner(volume.path().to_owned())?;
+        crate::daemon::sqlite_store::validate_advanced_rows(&db, volume.path())?;
         owner.update_member([1; 20], member_id.user, "read", Some(&identity), vec![])?;
 
         let sign = |who: &Identity, name: &[u8], time: i64| -> Result<Value> {
@@ -1267,6 +1275,7 @@ mod tests {
         // Revoked member without write grant must still fail.
         owner.update_member([1; 20], member_id.user, "revoked", None, vec![])?;
         assert!(owner.verify_allow_unauthorized(&demoted).is_err());
+        crate::daemon::sqlite_store::validate_advanced_rows(&db, volume.path())?;
 
         // Owner with active write grant returns Ok(true).
         let owned = sign(
