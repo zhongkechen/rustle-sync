@@ -3,10 +3,10 @@
 //! Foreground daemon and its REST management interface.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder};
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -3185,13 +3185,7 @@ pub fn serve(options: Options) -> Result<()> {
         .mode(0o700)
         .create(&storage)?;
     let storage = storage.canonicalize()?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .write(true)
-        .open(storage.join("daemon.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock).context("daemon storage is already in use")?;
+    let _lock = crate::storage_lock::lock_storage(&storage)?;
     match fs::symlink_metadata(storage.join("state.json")) {
         Ok(_) => bail!("Legacy Rust volume is not supported; v1 requires a separate volume"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}

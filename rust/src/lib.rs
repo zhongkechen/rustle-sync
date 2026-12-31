@@ -39,6 +39,7 @@ mod peer;
 mod rate;
 #[cfg(unix)]
 mod relay;
+mod storage_lock;
 #[cfg(unix)]
 mod tracker;
 #[cfg(unix)]
@@ -47,6 +48,9 @@ mod transfer;
 mod udp_limits;
 #[cfg(unix)]
 mod utp;
+#[cfg(windows)]
+#[allow(dead_code)] // Foundation; integrate when the Windows filesystem port is ready.
+mod windows_identity;
 #[cfg(unix)]
 mod wire;
 
