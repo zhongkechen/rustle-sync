@@ -13,9 +13,9 @@ import subprocess
 from threading import Thread
 
 from browser_helpers import find_browser, requires_browser
-from client_adapters import LOOPBACK
+from client_adapters import AdapterHTTPError, LOOPBACK
 from fixtures import DaemonTestCase
-from http_helpers import raw_request, wait_until
+from http_helpers import legacy_session, raw_request, wait_until
 from profiles import requires_version
 
 
@@ -419,6 +419,94 @@ class DashboardTests(DaemonTestCase):
             if not selective:
                 self.assertFalse(file_info(fid, "new.txt")["selectedfordownload"])
                 self.assertFalse((destination / "new.txt").exists())
+
+    @requires_browser
+    @requires_version("v2", feature="web")
+    def test_browser_uses_server_folder_path_hints_and_reconnects_explicit_path(self):
+        node = self.start_node("server-path-ui")
+        default = node.root / "Shared folders"
+        default.mkdir()
+        occupied = default / "my-share"
+        occupied.mkdir()
+        (occupied / "local.txt").write_bytes(b"keep")
+        original = default / "报告 files"
+        original.mkdir()
+        (original / "preserved.txt").write_bytes(b"original data")
+        node.http("PATCH", "client/settings", {"folders_storage_path": str(default)})
+        _, legacy = legacy_session(node)
+        extra = default / "新目录 with spaces"
+        self.assertEqual(legacy("adddir", path=str(extra)),
+                         (200, {"status": 200, "path": str(extra)}))
+        self.assertTrue(extra.is_dir())
+        status, listing = legacy("getdir", dir=str(default))
+        self.assertEqual(status, 200)
+        self.assertEqual({row["name"]: row["path"] for row in listing["folders"]},
+                         {path.name: str(path) for path in (occupied, original, extra)})
+        status, attributes = legacy("getattr", path=str(extra))
+        self.assertEqual(status, 200)
+        self.assertTrue(attributes["read"] and attributes["write"] and attributes["dir"])
+        self.assertIsInstance(attributes["available_space"], int)
+        self.assertGreaterEqual(attributes["available_space"], 0)
+        status, refusal = legacy("getdir", dir="relative")
+        # Earlier Unix legacy surfaces encode the same rejection differently:
+        # Python sends the legacy error code, Rust an HTTP client error.
+        if status == 200:
+            self.assertEqual(refusal, {"status": 200, "value": {"error": 100,
+                            "message": "Expected an absolute server path"}})
+        else:
+            self.assertEqual(status, 400)
+        folder = node.http("POST", "folders", {"path": str(original), "name": "报告 files",
+                            "version": 2, "force": True, "searchlan": False,
+                            "searchdht": False, "usetracker": False, "relay": False})
+        fid = folder["id"]
+        node.http("DELETE", f"folders/{fid}")
+        self.assertEqual(node.http("GET", "folders")["disconnectedfolders"][0]["id"], fid)
+
+        add_hint = default / "my-share-1"
+        unused_reconnect_candidate = default / "报告 files-1"
+        # Creation hints avoid existing data; reconnect hints point only to
+        # an existing directory without overlapping a registered share.
+        for name, expected in (("my-share", add_hint), ("报告 files", unused_reconnect_candidate)):
+            self.assertEqual(node.http("POST", "client/suggestedfolderpath",
+                                       {"foldername": name})["path"], str(expected))
+            self.assertFalse(expected.exists())
+        self.assertEqual(node.http("POST", "client/suggestedfolderpath",
+                                   {"foldername": "报告 files", "existing": True})["path"], str(original))
+        link = default / "alias"
+        link.symlink_to(original, target_is_directory=True)
+        for request in ({"foldername": "missing", "existing": True},
+                        {"foldername": "alias", "existing": True},
+                        {"foldername": "报告 files", "existing": "true"}):
+            with self.assertRaises(AdapterHTTPError) as refusal:
+                node.http("POST", "client/suggestedfolderpath", request)
+            self.assertEqual(refusal.exception.status, 400)
+
+        profile = self.root / "server-path-browser-profile"
+        profile.mkdir()
+        result = subprocess.run(
+            ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
+             find_browser(), str(profile), f"http://{LOOPBACK}:{node.http_port}/gui/"],
+            capture_output=True, text=True, timeout=85,
+            env={**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
+                 "XDG_CACHE_HOME": str(profile),
+                 "RUSTLE_SERVER_PATHS_BROWSER_CASE": json.dumps({"name": "报告 files",
+                     "addHint": str(add_hint), "reconnectHint": str(original),
+                     "reconnectPath": str(original)})},
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        node.stop()
+        node.start(10)
+        detail = node.http("GET", f"folders/{fid}")
+        self.assertEqual(detail["path"], str(original))
+        self.assertEqual(detail["id"], fid)
+        with self.assertRaises(AdapterHTTPError) as overlap:
+            node.http("POST", "client/suggestedfolderpath",
+                      {"foldername": "报告 files", "existing": True})
+        self.assertEqual(overlap.exception.status, 400)
+        self.assertEqual((original / "preserved.txt").read_bytes(), b"original data")
+        self.assertEqual((occupied / "local.txt").read_bytes(), b"keep")
+        self.assertFalse(add_hint.exists())
+        self.assertFalse(unused_reconnect_candidate.exists())
 
     @requires_browser
     @requires_version("v3", feature="web")

@@ -73,6 +73,6 @@ vectors, and matching native file observations across edits and replacement.
 The actual NTFS test may observe a wide identity: it compares the complete
 raw identity and requires both platforms' projections to refuse it
 consistently. On Unix the standalone runner explicitly skips the native
-Windows observation case. The Windows CI job requires all five cases.
+Windows observation case. The Windows CI job requires all seven cases.
 These results cannot be counted as sync, cross-OS interoperability or
 state-volume compatibility.

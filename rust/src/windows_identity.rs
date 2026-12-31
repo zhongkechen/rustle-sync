@@ -156,4 +156,4 @@ mod native {
 }
 
 #[cfg(windows)]
-pub(crate) use native::observe_file;
+pub(crate) use native::{observe_file, Observation};

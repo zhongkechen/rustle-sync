@@ -7,7 +7,7 @@ daemon is not yet available. This is NOT a native daemon or sync test.
 """
 
 import argparse
-import importlib.util
+import importlib
 import json
 import os
 from pathlib import Path
@@ -18,22 +18,27 @@ import tempfile
 import threading
 import time
 import unittest
+from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 def source_module(name):
-    spec = importlib.util.spec_from_file_location(name, ROOT / "python" / "rustle_sync" / (name + ".py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    # Load actual platform source files with their real relative imports,
+    # without enabling the incomplete Windows rustle_sync package runtime.
+    package_name = "_rustle_platform_probe"
+    if package_name not in sys.modules:
+        package = ModuleType(package_name)
+        package.__path__ = [str(ROOT / "python" / "rustle_sync")]
+        sys.modules[package_name] = package
+    return importlib.import_module(package_name + "." + name)
 
 
 storage_lock = source_module("storage_lock")
 identity = source_module("windows_identity")
 
 
-def child(mode, path):
+def child(mode, path, *args):
     if mode == "observe":
         with open(path, "rb") as file:
             values = identity.observe_file(file)
@@ -43,6 +48,23 @@ def child(mode, path):
             stamp = None
         print(json.dumps([values[0], values[1].hex(), *values[2:], stamp]))
         return 0
+    if mode in ("read", "read-hold"):
+        source_module_io = source_module("windows_file_io")
+        try:
+            with source_module_io.WindowsFileSource(path) as source:
+                if mode == "read-hold":
+                    print("opened", flush=True)
+                    if not sys.stdin.read(1):
+                        return 2
+                else:
+                    pairs = zip(args[::2], args[1::2])
+                    print(json.dumps([list(source.read_exact_at(int(offset), int(length)))
+                                      for offset, length in pairs]))
+            return 0
+        except BlockingIOError:
+            return 3
+        except (OSError, ValueError):
+            return 4
     try:
         with storage_lock.lock_storage(path):
             print("locked", flush=True)
@@ -186,6 +208,85 @@ class StoragePrimitives(unittest.TestCase):
                                    *([None] * 7)])
         self.assertEqual(py, observed)
 
+    def test_native_windows_bounded_positioned_reads(self):
+        if os.name != "nt":
+            self.skipTest("native Windows source requires Windows")
+        source = self.root / "source.bin"
+        original = (bytes(range(251)) * 8500)[:2 * 1024 * 1024 + 4096]
+        source.write_bytes(original)
+        ranges = [4096, 31, 0, 64, len(original) - 12, 12, 2000, 1024]
+        for language in ("python", "rust"):
+            with self.subTest(language=language):
+                got = subprocess.run(self.command(language, "read", source, *ranges), check=True,
+                                     text=True, capture_output=True, timeout=15)
+                wanted = [list(original[offset:offset + length])
+                          for offset, length in zip(ranges[::2], ranges[1::2])]
+                self.assertEqual(json.loads(got.stdout), wanted)
+                for offset, length in ((len(original) - 2, 3), (0, 0), (0, 2 * 1024 * 1024 + 1)):
+                    bad = subprocess.run(self.command(language, "read", source, offset, length),
+                                         capture_output=True, text=True, timeout=15)
+                    self.assertEqual(bad.returncode, 4, bad.stderr)
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_native_windows_source_sharing_busy_then_safe_retry(self):
+        if os.name != "nt":
+            self.skipTest("native Windows source requires Windows")
+        import ctypes
+        from ctypes import wintypes
+
+        path = self.root / "source.bin"
+        temporary = self.root / "candidate.bin"
+        original = b"previous bytes"
+        path.write_bytes(original)
+        temporary.write_bytes(b"verified candidate placeholder")
+
+        # Existing editor with write access and no sharing. Reading must be
+        # an explicit busy outcome, not a missing/empty version or deletion.
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        editor = kernel.CreateFileW(str(path), 0x40000000, 0, None, 3, 0, None)
+        self.assertNotEqual(editor, ctypes.c_void_p(-1).value)
+        try:
+            for language in ("python", "rust"):
+                blocked = subprocess.run(self.command(language, "read", path, 0, len(original)),
+                                         capture_output=True, text=True, timeout=15)
+                self.assertEqual(blocked.returncode, 3, blocked.stderr)
+        finally:
+            self.assertTrue(kernel.CloseHandle(editor))
+
+        # Each source must acquire successfully on a separate explicit retry.
+        for language in ("python", "rust"):
+            with self.subTest(language=language):
+                got = subprocess.run(self.command(language, "read", path, 0, len(original)),
+                                     capture_output=True, text=True, check=True, timeout=15)
+                self.assertEqual(json.loads(got.stdout), [list(original)])
+                process = subprocess.Popen(self.command(language, "read-hold", path),
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, text=True)
+                self.addCleanup(self.cleanup, process)
+                received = queue.Queue()
+                threading.Thread(target=lambda: received.put(process.stdout.readline().strip()),
+                                 daemon=True).start()
+                self.assertEqual(received.get(timeout=15), "opened")
+                # Deny both a writer and name replacement during the held read.
+                with self.assertRaises(OSError):
+                    path.open("r+b")
+                with self.assertRaises(OSError):
+                    os.replace(temporary, path)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(temporary.read_bytes(), b"verified candidate placeholder")
+                process.stdin.write("x")
+                process.stdin.flush()
+                self.assertEqual(process.wait(timeout=15), 0)
+        # No actual installation helper is claimed here. The external fixture
+        # can replace safely after both sources release their handles.
+        os.replace(temporary, path)
+        self.assertEqual(path.read_bytes(), b"verified candidate placeholder")
+
     def test_native_windows_file_id_and_change_time(self):
         if os.name != "nt":
             # The standalone runner makes scope explicit when run on Unix.
@@ -236,7 +337,7 @@ class StoragePrimitives(unittest.TestCase):
 
 if __name__ == "__main__":
     if "--child" in sys.argv:
-        sys.exit(child(sys.argv[2], Path(sys.argv[3])))
+        sys.exit(child(sys.argv[2], Path(sys.argv[3]), *sys.argv[4:]))
     parser = argparse.ArgumentParser()
     parser.add_argument("--rust-probe", type=Path, required=True)
     args = parser.parse_args()

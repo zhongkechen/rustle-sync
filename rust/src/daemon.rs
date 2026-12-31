@@ -2463,13 +2463,26 @@ fn route_request_internal(
                 .as_str()
                 .and_then(master::local_folder_label)
                 .ok_or(RequestError(400, "Invalid folder name"))?;
-            let target =
+            let existing = body
+                .get("existing")
+                .map(|value| value.as_bool().context("existing must be a boolean"))
+                .transpose()?
+                .unwrap_or(false);
+            let target = if existing {
+                master::existing_folder_path(node, &state.persisted.folders, dir, name)?.ok_or(
+                    RequestError(
+                        400,
+                        "No existing directory is available beneath the default folder path",
+                    ),
+                )?
+            } else {
                 master::available_folder_path(node, &state.persisted.folders, dir, name, false)?
                     .ok_or(RequestError(
                         400,
                         "No safe directory is available beneath the default folder path",
-                    ))?;
-            Ok(json!({"path": target}))
+                    ))?
+            };
+            Ok(json!({"path": web::display_server_path(&target)?}))
         }
         (Method::Get | Method::Patch | Method::Put, ["client"]) => {
             if method != &Method::Get {
