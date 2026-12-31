@@ -198,31 +198,40 @@ impl Acl {
             .flatten()
     }
 
-    pub(super) fn manifest_key(&self, main: &Value, signature: &[u8]) -> Result<VerifyingKey> {
+    pub(super) fn manifest_signer(&self, main: &Value, signature: &[u8]) -> Result<(VerifyingKey, bool)> {
         let user = main.data("user")?.try_into()?;
         let member = self
             .member(&user)
             .context("unknown advanced manifest signer")?;
         let time = main.num("time")?;
+        let active_member = self.active(&user);
+        let authorized = self.grants(&user).any(|grant| {
+            let active = grant.num("state").ok() == Some(1);
+            active && active_member && grant.num("time").is_ok_and(|start| time >= start)
+                || !active
+                    && grant
+                        .field("valid_signatures")
+                        .and_then(Value::list)
+                        .is_ok_and(|items| {
+                            items
+                                .iter()
+                                .any(|item| item.bytes().ok() == Some(signature))
+                        })
+        });
         ensure!(
-            self.grants(&user).any(|grant| {
-                let active = grant.num("state").ok() == Some(1);
-                active && self.active(&user) && grant.num("time").is_ok_and(|start| time >= start)
-                    || !active
-                        && grant
-                            .field("valid_signatures")
-                            .and_then(Value::list)
-                            .is_ok_and(|items| {
-                                items
-                                    .iter()
-                                    .any(|item| item.bytes().ok() == Some(signature))
-                            })
-            }),
+            authorized || active_member,
             "file has no matching advanced write grant"
         );
-        Ok(VerifyingKey::from_bytes(
-            member.field("public_keys")?.data("file")?.try_into()?,
-        )?)
+        Ok((
+            VerifyingKey::from_bytes(member.field("public_keys")?.data("file")?.try_into()?)?,
+            authorized,
+        ))
+    }
+
+    pub(super) fn manifest_key(&self, main: &Value, signature: &[u8]) -> Result<VerifyingKey> {
+        let (key, authorized) = self.manifest_signer(main, signature)?;
+        ensure!(authorized, "file has no matching advanced write grant");
+        Ok(key)
     }
 }
 

@@ -729,6 +729,20 @@ def remote_tree(tunnel, channel, verifier, root, *, hash_fn=sha, digest_size=20,
             raise ValueError("Peer manifest differs from the advertised folder root")
         for entry in tree.entries.values():
             _verify_session_entry(key, verifier, entry, True)
+    elif hasattr(verifier, "verify_manifest_allow_unauthorized"):
+        if tree.root != root:
+            raise ValueError("Peer manifest differs from the advertised folder root")
+        unauthorized = set()
+        for path, entry in tree.entries.items():
+            if not verifier.verify_manifest_allow_unauthorized(entry[b"sig"], entry[b"main"]):
+                unauthorized.add(path)
+        if unauthorized:
+            # Keep the full snapshot only to authenticate `root`; exclude
+            # unauthorized entries from active demoted/read-only members.
+            return Tree(
+                {path: entry for path, entry in tree.entries.items() if path not in unauthorized},
+                hash_fn=hash_fn, digest_size=digest_size,
+            )
     else:
         tree.verify(verifier, root, sign_raw=sign_raw)
     return tree
