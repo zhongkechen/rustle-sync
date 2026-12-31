@@ -216,6 +216,23 @@ Chromium (or Google Chrome) and Node.js. The advanced-sharing and signed A/B his
 | Drive a client with a different management API | [External adapters](#external-adapters) |
 | Check a feature's on-disk contract | [Local storage checks](#verify-local-storage) |
 
+### Windows console shutdown foundation
+
+The shared runner distinguishes graceful stop from process crashes. On Linux
+and macOS it requests `SIGTERM`. On Windows it starts an owned console process
+group and requests `CTRL_BREAK_EVENT`; `Popen.terminate()` and `kill()` are
+forced process termination there. The management shutdown assertions still
+require exit code zero, not a fallback kill. The runner reports a forced
+fallback and fails a Windows graceful endpoint stop if it had to force exit.
+
+The native **Windows shutdown primitives** job tests real, isolated child
+processes under CPython 3.13/3.14 and an MSVC-compiled fixture using the Rust
+console handler, with actual listener ports, graceful completion markers and
+forced exits. This verifies the handlers and runner lifecycle only: full
+Windows daemon execution, launcher process-tree ownership, sign-out/close
+deadlines, disk metrics and synchronization recovery are not certified by
+these fixtures. The ordinary E2E suite still requires Linux or macOS.
+
 ### Discover tests
 
 Use the shared runner to list cases, run the full suite, or select a single
