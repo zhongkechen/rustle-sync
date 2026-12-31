@@ -202,6 +202,7 @@ class Folder:
         self.retired_peers = {}
         self._peer_availability = {}
         self._peer_bitlists = {}
+        self._metadata_import_roots = set()
         self._peer_reconciled = {}
         self._active_peer_sessions = {}
         self.sync_revision = 0
@@ -272,6 +273,22 @@ class Folder:
         # identity is available. Never treat it as successful evidence.
         peer = getattr(error, "reconcile_peer_id", candidate)
         return self.alternate_healthy_peer(peer)
+
+    def metadata_only_reader(self):
+        with self.lock:
+            return (self.key.kind == "B" and self.config.selective
+                    and not self.config.selected)
+
+    def try_metadata_import(self, root):
+        with self.lock:
+            if root in self._metadata_import_roots:
+                return False
+            self._metadata_import_roots.add(root)
+            return True
+
+    def finish_metadata_import(self, root):
+        with self.lock:
+            self._metadata_import_roots.remove(root)
 
     def peer_bitlist(self, peer, root):
         with self.lock:

@@ -222,6 +222,7 @@ class PeerSession:
         self.name = name
         self.incoming = incoming
         self.reconciling = False
+        self.reconcile_deferred = False
         self.max_time_diff = max_time_diff
         self.advanced = folder.key if isinstance(folder.key, AdvancedKey) else None
         self.refresh_tree()
@@ -883,6 +884,7 @@ def reconcile_same_root(session, channel, verifier, root, remote_hash, counts, p
 
 def reconcile(session):
     session.reconciling = True
+    session.reconcile_deferred = False
     try:
         return reconcile_inner(session)
     finally:
@@ -972,35 +974,62 @@ def reconcile_inner(session):
                 return reconcile_same_root(session, channel, verifier, root, remote_hash, counts, public)
     elif checkpoint_enabled:
         folder.availability_checkpoint(peer, root)  # Discard a hint for a different manifest.
-    remote = None
-    fetch_mode = "full"
-    inc_err = None
-    if session.advanced is None and session.tree.entries and not root_match and any(root):
-        try:
-            remote = incremental_remote_tree(
-                tunnel, channel, verifier, root, session.tree,
+    # Do not allocate concurrent full manifests for an empty-selection
+    # reader. Busy sessions finish this state exchange and retry normally.
+    metadata_root = root if not root_match and folder.metadata_only_reader() else None
+    if metadata_root is not None and not folder.try_metadata_import(metadata_root):
+        session.reconcile_deferred = True
+        tunnel.mux(4, channel)
+        session.channels.pop(channel, None)
+        tunnel.flush_compressed()
+        log.debug("Peer reconcile: root_match=false mode=metadata-deferred fetched=0")
+        return False
+    try:
+        if metadata_root is not None and folder.tree(
+                allow_upload=tunnel.wire.content_limit(uploading=True) != 0).root != session.wire_tree.root:
+            session.reconcile_deferred = True
+            tunnel.mux(4, channel)
+            session.channels.pop(channel, None)
+            tunnel.flush_compressed()
+            return False
+        remote = None
+        fetch_mode = "full"
+        inc_err = None
+        if session.advanced is None and session.tree.entries and not root_match and any(root):
+            try:
+                remote = incremental_remote_tree(
+                    tunnel, channel, verifier, root, session.tree,
+                    hash_fn=folder.key.hash_fn, digest_size=folder.key.digest_size, sign_raw=folder.key.sign_raw,
+                    key=folder.key, plain_manifest=session.plain_manifest,
+                )
+                fetch_mode = "inc"
+            except (ValueError, KeyError, TypeError, EOFError, InvalidSignature) as error:
+                # Older peers may reject nested node queries or omit the bitlist.
+                # Start a new state snapshot, never mix responses across epochs.
+                fetch_mode = "fallback"
+                inc_err = str(error) or type(error).__name__
+                tunnel.mux(4, channel)
+                session.channels.pop(channel, None)
+                channel, verifier, root = start_state()
+                if metadata_root is not None and root != metadata_root:
+                    session.reconcile_deferred = True
+                    tunnel.mux(4, channel)
+                    session.channels.pop(channel, None)
+                    tunnel.flush_compressed()
+                    return False
+                observed = None
+        if remote is None:
+            remote = remote_tree(
+                tunnel, channel, verifier, root,
                 hash_fn=folder.key.hash_fn, digest_size=folder.key.digest_size, sign_raw=folder.key.sign_raw,
                 key=folder.key, plain_manifest=session.plain_manifest,
             )
-            fetch_mode = "inc"
-        except (ValueError, KeyError, TypeError, EOFError, InvalidSignature) as error:
-            # Older peers may reject nested node queries or omit the bitlist.
-            # Start a new state snapshot, never mix responses across epochs.
-            fetch_mode = "fallback"
-            inc_err = str(error) or type(error).__name__
-            tunnel.mux(4, channel)
-            session.channels.pop(channel, None)
-            channel, verifier, root = start_state()
-            observed = None
-    if remote is None:
-        remote = remote_tree(
-            tunnel, channel, verifier, root,
-            hash_fn=folder.key.hash_fn, digest_size=folder.key.digest_size, sign_raw=folder.key.sign_raw,
-            key=folder.key, plain_manifest=session.plain_manifest,
-        )
-    fetched = len(remote.entries)
-    remote_wire = _session_tree_to_wire_tree(folder.key, remote, session.plain_manifest)
-    apply_entries(folder, tunnel, verifier, remote_wire.entries.values())
+        fetched = len(remote.entries)
+        remote_wire = _session_tree_to_wire_tree(folder.key, remote, session.plain_manifest)
+        apply_entries(folder, tunnel, verifier, remote_wire.entries.values())
+    finally:
+        if metadata_root is not None:
+            folder.finish_metadata_import(metadata_root)
     session.refresh_tree()
     if folder.key.signer is None and not session.wire_tree.entries:
         tunnel.mux(4, channel)
@@ -1215,7 +1244,8 @@ def sync_peer_connection(
                 except OSError as error:
                     error.reconcile_peer_id = tunnel.remote_peer
                     raise
-                folder.peer_reconciled(tunnel.remote_peer)
+                if not session.reconcile_deferred:
+                    folder.peer_reconciled(tunnel.remote_peer)
                 return tunnel.remote_peer.hex(), idle
         finally:
             if on_tunnel_stats is not None:
@@ -1316,9 +1346,11 @@ def accept_peer(
                 if delay == 0:
                     last_poll = time.monotonic()
                     idle = reconcile(session)
-                    folder.peer_reconciled(tunnel.remote_peer)
+                    if not session.reconcile_deferred:
+                        folder.peer_reconciled(tunnel.remote_peer)
+                        with folder.lock:
+                            folder.last_sync = int(time.time())
                     with folder.lock:
-                        folder.last_sync = int(time.time())
                         after = folder.sync_revision
                     streak = min(2, streak + 1) if idle and after == revision else 0
                     observed = after

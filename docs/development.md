@@ -247,9 +247,15 @@ piece offers still use the existing transfer path. New selections and
 concurrent root changes retain the normal installation and signed metadata
 checks. An unchanged notification is ignored only for a settled selective
 reader whose signed root, cached peer digest and local availability still
-match; changed or unknown hints wake synchronization. This targets repeated
-allocation on idle reconciliation, not initial concurrent manifest imports
-or all retained allocator pages. Other share types retain the existing
+match; changed or unknown hints wake synchronization. When a standard B reader has no selected paths, a per-folder, per-announced-root metadata
+import guard prevents several authenticated sessions from concurrently
+materializing changed-root manifests. A busy session closes its state
+exchange and retries normally, without recording a completed reconciliation;
+after the guard is acquired the prior local root is rechecked. The guard
+is released after the authenticated metadata import, or on any failure.
+Readers with selected paths and normal piece transfers are unaffected.
+This targets repeated allocation and concurrent metadata peaks, not all
+retained allocator pages. Other share types retain the existing
 reconciliation path. See #517 for allocator and long-idle measurements.
 
 ## End-to-end tests

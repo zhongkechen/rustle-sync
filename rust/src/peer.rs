@@ -164,6 +164,7 @@ pub(crate) struct Session {
     verbose: bool,
     incoming: bool,
     reconciling: bool,
+    reconcile_deferred: bool,
     outbound: HashMap<ChannelId, Outbound>,
     inbound: HashMap<ChannelId, Inbound>,
     offered: PendingOffers,
@@ -231,6 +232,7 @@ impl Session {
             verbose: false,
             incoming: false,
             reconciling: false,
+            reconcile_deferred: false,
             outbound: HashMap::new(),
             inbound: HashMap::new(),
             offered: PendingOffers::default(),
@@ -1265,9 +1267,10 @@ impl Session {
 
     fn reconcile(&mut self) -> Result<bool> {
         self.reconciling = true;
+        self.reconcile_deferred = false;
         let result = self.reconcile_inner();
         self.reconciling = false;
-        if result.is_ok() {
+        if result.is_ok() && !self.reconcile_deferred {
             self.folder.last_sync.store(now(), Ordering::Relaxed);
             if let Some(callback) = &self.reconciled {
                 callback();
@@ -1435,6 +1438,30 @@ impl Session {
             }
         }
 
+        // Several authenticated peers may announce the same changed root
+        // while an empty-selection reader is importing it. Do not allocate
+        // one complete signed manifest per session. A busy session closes
+        // this state exchange and keeps its independent normal retry.
+        let guarded_folder = Arc::clone(&self.folder);
+        let _metadata_import = if !root_match && guarded_folder.metadata_only_reader() {
+            let Some(guard) = guarded_folder.try_metadata_import(&root) else {
+                self.reconcile_deferred = true;
+                self.close(channel)?;
+                if self.verbose {
+                    eprintln!("Peer reconcile: root_match=false mode=metadata-deferred fetched=0");
+                }
+                return Ok(false);
+            };
+            // The root we sent before taking the guard may now be obsolete.
+            if guarded_folder.tree()?.root() != wire_tree.root() {
+                self.reconcile_deferred = true;
+                self.close(channel)?;
+                return Ok(false);
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let mut fetch_mode = "full";
         let mut inc_err = None::<String>;
         let remote_session = if self.folder.key.advanced.is_none()
@@ -1454,6 +1481,14 @@ impl Session {
                     inc_err = Some(error.to_string());
                     self.close(channel)?;
                     (channel, public, root) = self.open_state(tree.root())?;
+                    if _metadata_import
+                        .as_ref()
+                        .is_some_and(|guard| guard.root() != root)
+                    {
+                        self.reconcile_deferred = true;
+                        self.close(channel)?;
+                        return Ok(false);
+                    }
                     observed = None;
                     self.fetch_tree(channel, public, &root)?
                 }
@@ -1464,6 +1499,7 @@ impl Session {
         let fetched = remote_session.entries.len();
         let remote = self.session_tree_to_wire_tree(remote_session)?;
         self.apply(remote.entries.values().cloned())?;
+        drop(_metadata_import);
         self.apply_offers()?;
         let local = self.wire_tree()?;
         let local_session = self.state_tree_from(&local)?;
@@ -3094,6 +3130,18 @@ mod tests {
             *last_paths.borrow_mut() = seen.2;
             Ok((seen.0, seen.1))
         };
+        {
+            let guard = receiver
+                .try_metadata_import(full.root())
+                .expect("claim metadata import");
+            assert!(receiver.metadata_only_reader());
+            assert!(receiver.try_metadata_import(full.root()).is_none());
+            assert!(receiver.try_metadata_import(&[7; 20]).is_some());
+            assert_eq!(round([2; 20], true)?, (0, vec![]));
+            assert_eq!(round([3; 20], true)?, (0, vec![]));
+            assert!(receiver.tree()?.entries.is_empty());
+            drop(guard);
+        }
         assert_eq!(round([2; 20], true)?, (1, vec![]));
         assert_eq!(receiver.tree()?.root(), full.root());
         assert!(!dest.join("live.txt").exists());
@@ -3156,7 +3204,11 @@ mod tests {
 
         std::fs::write(source.join("new.txt"), b"new signed manifest")?;
         owner.scan()?;
-        assert_eq!(round([2; 20], true)?, (1, vec![vec![0; 20]]));
+        {
+            let _guard = receiver.try_metadata_import(owner.tree()?.root()).unwrap();
+            assert!(!receiver.metadata_only_reader());
+            assert_eq!(round([2; 20], true)?, (1, vec![vec![0; 20]]));
+        }
         assert_eq!(*last_paths.borrow(), [b"/new.txt//".to_vec()]);
         assert_eq!(receiver.tree()?.root(), owner.tree()?.root());
 

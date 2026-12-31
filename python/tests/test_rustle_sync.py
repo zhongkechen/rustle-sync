@@ -573,6 +573,17 @@ class SelectiveReconcileTests(unittest.TestCase):
                     done.result(timeout=5)
                 return requests
 
+            self.assertTrue(receiver.try_metadata_import(full.root))
+            try:
+                self.assertTrue(receiver.metadata_only_reader())
+                self.assertFalse(receiver.try_metadata_import(full.root))
+                self.assertTrue(receiver.try_metadata_import(b"Z" * 20))
+                receiver.finish_metadata_import(b"Z" * 20)
+                self.assertEqual(round_trip(), [])
+                self.assertEqual(round_trip(b"Q" * 20), [])
+                self.assertEqual(receiver.tree().entries, {})
+            finally:
+                receiver.finish_metadata_import(full.root)
             self.assertEqual(round_trip(), [(b"get_files", None)])
             self.assertEqual(receiver.tree().root, full.root)
             self.assertFalse((destination / "live.txt").exists())
@@ -606,7 +617,13 @@ class SelectiveReconcileTests(unittest.TestCase):
 
             (source / "new.txt").write_bytes(b"new signed manifest")
             owner.scan()
-            self.assertEqual(round_trip(), [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+            changed_root = owner.tree().root
+            self.assertTrue(receiver.try_metadata_import(changed_root))
+            try:
+                self.assertFalse(receiver.metadata_only_reader())
+                self.assertEqual(round_trip(), [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+            finally:
+                receiver.finish_metadata_import(changed_root)
             self.assertEqual(last_paths, [b"/new.txt//"])
             self.assertEqual(receiver.tree().root, owner.tree().root)
 
