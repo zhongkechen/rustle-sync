@@ -2717,6 +2717,18 @@ class Node:
             self._cleanup_job_staging(job)
         return folder
 
+    def _publish_terminal_job(self, job, folder):
+        # Caller holds self.lock and, when present, folder.receive_lock.
+        # Persist the terminal state and registration removal together; do
+        # not expose FINISHED to management while live progress can still
+        # override the completed byte count or an active session can resume.
+        self.store.put_job(job.id, job.to_dict(), detach_folder=True)
+        if folder is not None:
+            with folder.lock:
+                folder.config = replace(folder.config, path=None, paused=True)
+        self._forget_job_folder(job.id)
+        self.transfer_jobs[job.id] = job
+
     def _expire_job(self, job_id, reason=""):
         with self.lock:
             folder = self.job_folders.get(job_id)
@@ -2730,12 +2742,7 @@ class Node:
                         or self.job_folders.get(job_id) is not folder):
                     return
                 updated = replace(job, state=JOB_STATE_EXPIRED, error=reason or job.error)
-                self.store.put_job(job_id, updated.to_dict(), detach_folder=True)
-                if folder is not None:
-                    with folder.lock:
-                        folder.config = replace(folder.config, path=None, paused=True)
-                self._forget_job_folder(job_id)
-                self.transfer_jobs[job_id] = updated
+                self._publish_terminal_job(updated, folder)
         self._cleanup_job_staging(job)
 
     def _reconcile_job_folder(self, job_id):
@@ -2756,11 +2763,10 @@ class Node:
         if job.state != JOB_STATE_WORKING:
             return
         finished_now = False
-        errored_now = False
         with folder.receive_lock:
             with self.lock:
                 cur = self.transfer_jobs.get(job_id)
-                if cur is None or cur.state != JOB_STATE_WORKING or job_id not in self.job_folders:
+                if cur is None or cur.state != JOB_STATE_WORKING or self.job_folders.get(job_id) is not folder:
                     return
                 job = cur
             with folder.lock:
@@ -2806,8 +2812,8 @@ class Node:
                     cur = self.transfer_jobs.get(job_id)
                     if cur is not None and cur.state == JOB_STATE_WORKING:
                         completed = exc.delivered if isinstance(exc, DeliveryError) else ()
-                        self._save_job(replace(cur, state=JOB_STATE_ERROR, error=str(exc), delivered_files=completed))
-                        errored_now = True
+                        updated = replace(cur, state=JOB_STATE_ERROR, error=str(exc), delivered_files=completed)
+                        self._publish_terminal_job(updated, folder)
             else:
                 with self.lock:
                     cur = self.transfer_jobs.get(job_id)
@@ -2822,12 +2828,10 @@ class Node:
                             delivered_files=delivered,
                             error="",
                         )
-                        self._save_job(updated)
+                        self._publish_terminal_job(updated, folder)
                         finished_now = True
         if finished_now:
-            self._detach_job_folder(job_id, cleanup_staging=True)
-        elif errored_now:
-            self._detach_job_folder(job_id, cleanup_staging=False)
+            self._cleanup_job_staging(job)
 
     def _check_transfer_jobs(self):
         with self.lock:

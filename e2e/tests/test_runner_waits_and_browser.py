@@ -85,6 +85,15 @@ class BrowserPrerequisiteTests(unittest.TestCase):
                 patch("browser_helpers.shutil.which", return_value=None):
             self.assertEqual(find_browser(), executable)
 
+    def test_windows_edge_installation_outside_path(self):
+        executable = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+        with patch("browser_helpers.sys.platform", "win32"), patch(
+            "browser_helpers.os.environ", {"ProgramFiles(x86)": r"C:\Program Files (x86)"}
+        ), patch("browser_helpers.shutil.which", return_value=None), patch(
+            "browser_helpers.os.path.isfile", side_effect=lambda path: path == executable
+        ), patch("browser_helpers.os.access", return_value=True):
+            self.assertEqual(find_browser(), executable)
+
     def test_missing_browser_reports_an_explicit_skip(self):
         @requires_browser
         def browser_case(case):
