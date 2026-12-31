@@ -46,14 +46,15 @@ The script stages the canonical Web UI assets, SQLite schema and TLS parameters
 from `resources/` even if Git checked out symlinks as regular files. It builds
 a wheel into a disposable directory, installs it outside the checkout and
 verifies the executable's version, help and command discovery, configuration
-inspection, and exact bundled resources. Runtime operations explicitly refuse
+inspection, exact bundled resources, and installed cryptography/SQLite authentication
+and schema/reopen checks. Runtime operations explicitly refuse
 to run before accessing state or starting network listeners. The Windows
 bootstrap workflow does not replace existing Linux/macOS gates or publish a
 release.
 
 The Windows MSVC Rust **inspection bootstrap** uses the same CLI argument
 definitions and startup config validator as the Unix daemon. On Windows x64,
-with PowerShell 7, Python 3.13 and rustup installed, execute:
+with PowerShell 7, Python 3.13, rustup, MSVC build tools and Perl installed, execute:
 
 ```powershell
 ./packaging/windows/test_rust_cli.ps1
@@ -64,10 +65,23 @@ vectors; builds and tests with `x86_64-pc-windows-msvc` and locked dependencies;
 checks the archive resource bytes and PE architecture; then runs the actual
 release-mode executable outside the checkout. Help, version and startup
 configuration inspection are available. All runtime operations refuse before
-opening state or keys or binding any listeners. This does not yet link the
-Unix-only OpenSSL/SQLite backend or run peer synchronization on Windows.
-It does not install or publish a release. Windows filesystem and network
-operations, backend dependencies, and full native interoperability remain
+opening state or keys or binding any listeners. The script also builds a
+separate development-only feature variant of the actual executable using
+`--features windows-native-deps-probe`. It uses the locked OpenSSL binding and
+vendored source (the additional `openssl-src` crate in Cargo.lock), and the
+same bundled SQLite binding used by Unix. The locked Windows OpenSSL source
+version is independent of the OS OpenSSL version; it is not a release
+dependency selection or a claim of TLS interoperability. Compilation uses
+MSVC and Perl; the probe disables NASM to avoid an extra build prerequisite.
+The executable is copied alone to a clean directory and run with a system-only
+PATH, verifies native symbols belong to that executable, executes AES-GCM
+(including tamper rejection), verified local TLS and canonical SQLite schema
+creation/reopen, and cleans its temporary database. This probe does not
+change the ordinary bootstrap or development ZIP and does not install or
+publish a release. A clean directory and system-only PATH on a hosted runner
+are not a clean Windows VM without the MSVC runtime redistributable; that
+installation acceptance remains separate. The full Windows synchronization backend, filesystem
+and network operations, and native interoperability remain
 future work tracked by
 [#109](https://github.com/zhongkechen/rustle-sync/issues/109).
 

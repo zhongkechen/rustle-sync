@@ -55,3 +55,26 @@ def current_rule(enabled, rules, read_clock):
         return None
     return next((rule for rule in rules
                  if rule.day == local.tm_wday and rule.start <= local.tm_hour < rule.end), None)
+
+
+@dataclass(frozen=True)
+class TransferPolicy:
+    download: int
+    upload: int
+    manual: bool
+
+    @property
+    def schedule_paused(self):
+        return self.download == self.upload == 0
+
+    @property
+    def paused(self):
+        return self.manual or self.schedule_paused
+
+
+def effective_policy(enabled, rules, read_clock, global_download, global_upload, manual):
+    """Resolve current direction limits and manual-pause precedence."""
+    rule = current_rule(enabled, rules, read_clock)
+    if rule is not None:
+        return TransferPolicy(rule.down_limit, rule.up_limit, manual)
+    return TransferPolicy(global_download, global_upload, manual)

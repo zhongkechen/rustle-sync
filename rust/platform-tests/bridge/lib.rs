@@ -23,3 +23,6 @@ mod socket_wait;
 #[cfg(test)]
 #[path = "../../src/utp.rs"]
 mod utp;
+#[cfg(test)]
+#[path = "../../src/windows_adapters.rs"]
+mod windows_adapters;

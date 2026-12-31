@@ -40,10 +40,12 @@ mod peer;
 mod process_bridge;
 #[cfg_attr(windows, allow(dead_code))] // Windows daemon integration remains gated.
 mod process_metrics;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, test)))]
 mod rate;
 #[cfg(unix)]
 mod relay;
+#[cfg(any(unix, all(windows, test)))]
+mod schedule;
 mod socket_wait;
 mod storage_lock;
 mod tcp_listener;
@@ -56,6 +58,8 @@ mod udp_limits;
 mod udp_listener;
 #[cfg_attr(windows, allow(dead_code))] // Transport foundation; daemon remains gated.
 mod utp;
+#[cfg(windows)]
+mod windows_adapters;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod windows_browse;

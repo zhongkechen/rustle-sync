@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{Config, Node};
+pub(super) use crate::schedule::Schedule;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Settings {
@@ -26,54 +27,6 @@ pub(super) struct Settings {
 
 fn show_file_directory() -> bool {
     true
-}
-
-#[derive(Clone, Default, Deserialize, Serialize)]
-pub(super) struct Schedule {
-    pub(super) enabled: bool,
-    pub(super) rules: Vec<Rule>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Rule {
-    day: u8,
-    start: u8,
-    end: u8,
-    down_limit: i64,
-    up_limit: i64,
-}
-
-impl Schedule {
-    pub(super) fn validate(&self) -> Result<()> {
-        ensure!(self.rules.len() <= 168, "too many weekly transfer rules");
-        let mut hours = [[false; 24]; 7];
-        for rule in &self.rules {
-            ensure!(
-                rule.day < 7
-                    && rule.start < rule.end
-                    && rule.end <= 24
-                    && (-1..=i32::MAX as i64).contains(&rule.down_limit)
-                    && (-1..=i32::MAX as i64).contains(&rule.up_limit),
-                "invalid weekly transfer rule"
-            );
-            for hour in &mut hours[rule.day as usize][rule.start as usize..rule.end as usize] {
-                ensure!(!*hour, "weekly transfer rules overlap");
-                *hour = true;
-            }
-        }
-        Ok(())
-    }
-
-    fn current(&self) -> Option<&Rule> {
-        if !self.enabled || self.rules.is_empty() {
-            return None;
-        }
-        let local = crate::local_clock::current_local_hour()?;
-        self.rules
-            .iter()
-            .find(|rule| local.matches(rule.day, rule.start, rule.end))
-    }
 }
 
 impl Settings {
@@ -102,11 +55,11 @@ impl Settings {
     }
 
     pub(super) fn effective_rates(&self) -> (i64, i64) {
-        self.schedule
-            .current()
-            .map_or((show_rate(self.download), show_rate(self.upload)), |rule| {
-                (rule.down_limit, rule.up_limit)
-            })
+        self.schedule.effective_rates(
+            show_rate(self.download),
+            show_rate(self.upload),
+            crate::local_clock::current_local_hour,
+        )
     }
 
     pub(super) fn apply_policy(&self, node: &Node, manual: bool) {
