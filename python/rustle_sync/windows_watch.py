@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MPL-2.0
 """Windows recursive notification primitive. It requests scans, never deletions.
 
-Kept separate from DirectoryWatcher selection until the Windows storage and
-filesystem ports can validate a share root before reconciling changes.
+Selected by DirectoryWatcher on Windows. The daemon remains platform-gated
+until its storage and filesystem ports can reconcile only verified share roots.
 """
 
 from contextlib import contextmanager
@@ -215,10 +215,15 @@ class WindowsWatcher:
         self._closed = Event()
         self._wake = Event()
         self._roots = {}
+        self._scans = {}
 
     @contextmanager
     def scan(self, fid):
         root = None
+        token = object()
+        with self._lock:
+            if not self._closed.is_set():
+                self._scans[fid] = token
 
         def watch(path, *, metadata=False):
             nonlocal root
@@ -227,16 +232,30 @@ class WindowsWatcher:
                 # read is recursive, so child registrations are unnecessary.
                 root = os.fsdecode(path)
                 with self._lock:
-                    if not self._closed.is_set() and self._roots.get(fid) != root:
-                        self._roots[fid] = root
+                    if self._closed.is_set() or self._scans.get(fid) is not token:
+                        return
+                    previous = self._roots.get(fid)
+                    if previous is None or previous[0] != root:
+                        # A generation distinguishes a quick pause/resume of
+                        # the same path from an uninterrupted registration.
+                        self._roots[fid] = (root, token)
                         self._wake.set()
 
-        yield watch
-        if root is None:
-            self.forget(fid)
+        completed = False
+        try:
+            yield watch
+            completed = True
+        finally:
+            with self._lock:
+                # forget() or a newer scan invalidates the old callback.
+                if self._scans.get(fid) is token:
+                    self._scans.pop(fid)
+                    if completed and root is None and self._roots.pop(fid, None) is not None:
+                        self._wake.set()
 
     def forget(self, fid):
         with self._lock:
+            self._scans.pop(fid, None)
             self._roots.pop(fid, None)
             self._wake.set()
 
@@ -252,15 +271,16 @@ class WindowsWatcher:
                 with self._lock:
                     roots = self._roots.copy()
                 for fid in set(active) | set(retry):
-                    path = active[fid][0] if fid in active else retry[fid][0]
-                    if roots.get(fid) != path:
+                    registration = active[fid][0] if fid in active else retry[fid][0]
+                    if roots.get(fid) != registration:
                         if fid in active:
                             active.pop(fid)[1].close()
                         retry.pop(fid, None)
                         checked.pop(fid, None)
                 dirty = set()
                 now = monotonic()
-                for fid, path in roots.items():
+                for fid, registration in roots.items():
+                    path, _ = registration
                     if stopping.is_set() or self._closed.is_set():
                         break
                     if fid not in active:
@@ -268,10 +288,10 @@ class WindowsWatcher:
                         if previous is not None and now < previous[1]:
                             continue
                         try:
-                            active[fid] = (path, self._factory(path))
+                            active[fid] = (registration, self._factory(path))
                         except OSError as error:
                             delay = 0.2 if previous is None else min(previous[2] * 2, 5)
-                            retry[fid] = (path, now + delay, delay)
+                            retry[fid] = (registration, now + delay, delay)
                             if previous is None:
                                 log.warning("Windows notification root unavailable; periodic scans continue: %s", error)
                                 dirty.add(fid)
@@ -292,7 +312,7 @@ class WindowsWatcher:
                     except OSError as error:
                         active.pop(fid)[1].close()
                         checked.pop(fid, None)
-                        retry[fid] = (path, now + 0.2, 0.2)
+                        retry[fid] = (registration, now + 0.2, 0.2)
                         dirty.add(fid)
                         log.warning("Windows notification root lost; periodic scans continue: %s", error)
                 if dirty and not (stopping.is_set() or self._closed.is_set()):
@@ -308,5 +328,8 @@ class WindowsWatcher:
 
     def close(self):
         # Never close a handle from a different thread while a read is in flight.
-        self._closed.set()
-        self._wake.set()
+        with self._lock:
+            self._closed.set()
+            self._roots.clear()
+            self._scans.clear()
+            self._wake.set()
