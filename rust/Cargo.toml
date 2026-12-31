@@ -9,6 +9,13 @@ repository = "https://github.com/zhongkechen/rustle-sync"
 readme = "README.md"
 include = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "src/**", "assets/**"]
 
+[features]
+# Development-only executable probe; no change to default CLI or release builds.
+windows-native-deps-probe = [
+    "dep:openssl", "dep:openssl-sys", "dep:rusqlite", "dep:tempfile",
+    "windows-sys/Win32_Foundation", "windows-sys/Win32_System_LibraryLoader",
+]
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
@@ -49,6 +56,10 @@ zeroize = "1"
 [target.'cfg(windows)'.dependencies]
 socket2 = { version = "0.6.7", features = ["all"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }
+openssl = { version = "0.10.82", features = ["vendored"], optional = true }
+openssl-sys = { version = "0.9", optional = true }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
+tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
