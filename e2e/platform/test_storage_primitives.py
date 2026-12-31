@@ -63,7 +63,11 @@ def child(mode, path, *args):
             return 0
         except BlockingIOError:
             return 3
-        except (OSError, ValueError):
+        except identity.ProviderSourceUnavailable as error:
+            print(str(error), file=sys.stderr)
+            return 5
+        except (OSError, ValueError) as error:
+            print(str(error), file=sys.stderr)
             return 4
     try:
         with storage_lock.lock_storage(path):
@@ -208,6 +212,78 @@ class StoragePrimitives(unittest.TestCase):
                                    *([None] * 7)])
         self.assertEqual(py, observed)
 
+    def test_synthetic_cloud_metadata_policy(self):
+        # Metadata values only, not actual Cloud Files/OneDrive lifecycle tests.
+        # Exercise lone bits, ordinary files/directories, cloud tag families,
+        # unknown/mismatched tags, and hydrated cloud entries (still refused).
+        rows = [
+            (0x80, 0, "ordinary"),
+            (0x10, 0, "ordinary"),
+            (0x20 | 0x200, 0, "ordinary"),  # ordinary sparse/archive
+            *[(bit, 0, "provider-unavailable")
+              for bit in (0x1000, 0x40000, 0x80000, 0x100000, 0x400000)],
+            (0x10 | 0x400000, 0, "provider-unavailable"),
+            *[(0x400, 0x9000001A | (n << 12), "provider-unavailable")
+              for n in range(16)],
+            (0x10 | 0x400, 0x9000001A, "provider-unavailable"),
+            (0x80, 0x9000001A, "provider-unavailable"),
+            (0x400, 0xA0000003, "unsupported-reparse"),  # junction
+            (0x400, 0xA000000C, "unsupported-reparse"),  # symlink
+            (0x400, 0, "unsupported-reparse"),
+            (0x80, 0x8000001A, "unsupported-reparse"),
+            (0x400 | 0x1000, 0xA0000003, "provider-unavailable"),
+        ]
+        wire = "".join(f"{attributes} {tag}\n" for attributes, tag, _ in rows)
+        rust = subprocess.run(self.command("rust", "source-policy"), input=wire,
+                              check=True, capture_output=True, text=True, timeout=15)
+        self.assertEqual(rust.stdout.splitlines(), [expected for _, _, expected in rows])
+        for attributes, tag, expected in rows:
+            with self.subTest(attributes=attributes, tag=tag):
+                self.assertEqual(identity.source_policy(attributes, tag), expected)
+                if expected == "provider-unavailable":
+                    with self.assertRaisesRegex(identity.ProviderSourceUnavailable,
+                                                "retain existing data and index"):
+                        identity._enforce_policy(attributes, tag)
+                elif expected == "unsupported-reparse":
+                    with self.assertRaises(OSError) as error:
+                        identity._enforce_policy(attributes, tag)
+                    self.assertNotIsInstance(error.exception, identity.ProviderSourceUnavailable)
+                else:
+                    identity._enforce_policy(attributes, tag)
+
+    def test_native_windows_source_policy_ordinary_and_junction(self):
+        if os.name != "nt":
+            self.skipTest("native Windows metadata requires Windows")
+        # These files are known local test data, not simulated OneDrive data.
+        # Source policy uses metadata, not the filename suffix.
+        source = self.root / "payload.rsls"
+        payload = b"ordinary local test content"
+        source.write_bytes(payload)
+        outside = self.root / "outside"
+        outside.mkdir()
+        outside_data = outside / "sentinel"
+        outside_data.write_bytes(b"outside unchanged")
+        junction = self.root / "foreign"
+        subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
+                       check=True, capture_output=True, text=True, timeout=15)
+        try:
+            for language in ("python", "rust"):
+                with self.subTest(language=language):
+                    got = subprocess.run(self.command(language, "read", source, 0, len(payload)),
+                                         capture_output=True, text=True, timeout=15)
+                    self.assertEqual(got.returncode, 0, got.stderr)
+                    self.assertEqual(json.loads(got.stdout), [list(payload)])
+                    for entry in (outside, junction):
+                        refused = subprocess.run(self.command(language, "read", entry, 0, 1),
+                                                 capture_output=True, text=True, timeout=15)
+                        self.assertEqual(refused.returncode, 4, refused.stderr)
+                        self.assertIn("reparse point" if entry == junction else "regular",
+                                      refused.stderr.lower())
+                    self.assertEqual(source.read_bytes(), payload)
+                    self.assertEqual(outside_data.read_bytes(), b"outside unchanged")
+        finally:
+            junction.rmdir()
+
     def test_native_windows_bounded_positioned_reads(self):
         if os.name != "nt":
             self.skipTest("native Windows source requires Windows")
@@ -217,8 +293,9 @@ class StoragePrimitives(unittest.TestCase):
         ranges = [4096, 31, 0, 64, len(original) - 12, 12, 2000, 1024]
         for language in ("python", "rust"):
             with self.subTest(language=language):
-                got = subprocess.run(self.command(language, "read", source, *ranges), check=True,
+                got = subprocess.run(self.command(language, "read", source, *ranges),
                                      text=True, capture_output=True, timeout=15)
+                self.assertEqual(got.returncode, 0, got.stderr)
                 wanted = [list(original[offset:offset + length])
                           for offset, length in zip(ranges[::2], ranges[1::2])]
                 self.assertEqual(json.loads(got.stdout), wanted)

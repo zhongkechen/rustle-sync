@@ -37,9 +37,26 @@ pub(crate) fn v1_stamp(
     Ok([volume, inode, size, unix_ns(modified)?, unix_ns(changed)?])
 }
 
+/// Conservative policy for both directories and files. Even hydrated cloud
+/// reparse points are unsupported: this is not a Cloud Files integration.
+pub(crate) fn source_policy(attributes: u32, tag: u32) -> &'static str {
+    const PROVIDER_ATTRIBUTES: u32 = 0x1000     // OFFLINE
+        | 0x00040000                           // RECALL_ON_OPEN (also EA)
+        | 0x00080000                           // PINNED
+        | 0x00100000                           // UNPINNED
+        | 0x00400000; // RECALL_ON_DATA_ACCESS
+    if attributes & PROVIDER_ATTRIBUTES != 0 || tag & !0x0000f000 == 0x9000001a {
+        "provider-unavailable"
+    } else if attributes & 0x400 != 0 || tag != 0 {
+        "unsupported-reparse"
+    } else {
+        "ordinary"
+    }
+}
+
 #[cfg(windows)]
 mod native {
-    use super::invalid;
+    use super::{invalid, source_policy};
     use std::ffi::c_void;
     use std::fs::File;
     use std::io;
@@ -64,6 +81,13 @@ mod native {
         links: u32,
         delete_pending: u8,
         directory: u8,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileAttributeTagInfo {
+        attributes: u32,
+        tag: u32,
     }
 
     #[repr(C)]
@@ -118,8 +142,23 @@ mod native {
         }
     }
 
+    fn enforce_policy(attributes: u32, tag: u32) -> io::Result<()> {
+        match source_policy(attributes, tag) {
+            "provider-unavailable" => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows provider-managed or offline source unavailable; retain existing data and index",
+            )),
+            "unsupported-reparse" => Err(invalid("unsupported Windows reparse point")),
+            _ => Ok(()),
+        }
+    }
+
     fn read(file: &File) -> io::Result<Observation> {
+        // Query metadata only; never read an unavailable source to see if it works.
+        let tag: FileAttributeTagInfo = query(file, 9)?;
+        enforce_policy(tag.attributes, tag.tag)?;
         let basic: FileBasicInfo = query(file, 0)?;
+        enforce_policy(basic.attributes, tag.tag)?;
         let standard: FileStandardInfo = query(file, 1)?;
         let identity: FileIdInfo = query(file, 18)?;
         if basic.attributes & (0x10 | 0x400) != 0
@@ -131,6 +170,8 @@ mod native {
                 "expected a regular available non-reparse Windows file",
             ));
         }
+        let after: FileAttributeTagInfo = query(file, 9)?;
+        enforce_policy(after.attributes, after.tag)?;
         Ok(Observation {
             volume: identity.volume,
             id: identity.id,

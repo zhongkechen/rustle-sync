@@ -17,6 +17,20 @@ use std::path::Path;
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     let mode = args.get(1).and_then(|arg| arg.to_str()).unwrap_or("");
+    if mode == "source-policy" {
+        for line in io::stdin().lock().lines() {
+            let line = line.unwrap();
+            let parts: Vec<_> = line.split_whitespace().collect();
+            println!(
+                "{}",
+                windows_identity::source_policy(
+                    parts[0].parse().unwrap(),
+                    parts[1].parse().unwrap()
+                )
+            );
+        }
+        return;
+    }
     if mode == "project" {
         let rows = io::stdin().lock().lines();
         for line in rows {
@@ -84,10 +98,10 @@ fn main() {
         })();
         if let Err(error) = result {
             eprintln!("source refused: {error}");
-            std::process::exit(if error.kind() == io::ErrorKind::WouldBlock {
-                3
-            } else {
-                4
+            std::process::exit(match error.kind() {
+                io::ErrorKind::WouldBlock => 3,
+                io::ErrorKind::Unsupported => 5,
+                _ => 4,
             });
         }
         return;

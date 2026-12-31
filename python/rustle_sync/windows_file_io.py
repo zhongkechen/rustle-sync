@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from threading import Lock
 
-from .windows_identity import observe_file
+from .windows_identity import observe_file, observe_handle
 
 MAX_PIECE = 2 * 1024 * 1024
 
@@ -37,12 +37,25 @@ def _open_source(path):
     name = os.fspath(Path(path).absolute())
     if "\0" in name:
         raise ValueError("NUL in Windows source path")
-    # GENERIC_READ, FILE_SHARE_READ: deny concurrent write/delete handles.
-    # OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT: no creation or final link traversal.
-    handle = kernel.CreateFileW(name, 0x80000000, 1, None, 3, 0x00200000, None)
-    if handle == ctypes.c_void_p(-1).value:
+    # Metadata-only FILE_READ_ATTRIBUTES, OPEN_EXISTING, no recall or final
+    # reparse traversal. BACKUP_SEMANTICS lets us reject directory metadata.
+    # Request data access only after this entry's policy is checked.
+    flags = 0x00100000 | 0x00200000
+    metadata = kernel.CreateFileW(name, 0x80, 1, None, 3, flags | 0x02000000, None)
+    if metadata == ctypes.c_void_p(-1).value:
         raise _busy_error(ctypes.WinError(ctypes.get_last_error()))
+    handle = None
     try:
+        before = observe_handle(metadata)
+        # ReOpenFile rejects the safety flags on native NTFS. Reopen the
+        # trusted-parent path, preserving no-recall/reparse and source sharing.
+        # Verify both policy and full observation before any content read.
+        reopened = kernel.CreateFileW(name, 0x80000000, 1, None, 3, flags, None)
+        if reopened == ctypes.c_void_p(-1).value:
+            raise _busy_error(ctypes.WinError(ctypes.get_last_error()))
+        handle = reopened
+        if observe_handle(handle) != before:
+            raise OSError("Windows source changed while opening")
         fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
         handle = None
         try:
@@ -50,7 +63,13 @@ def _open_source(path):
         except BaseException:
             os.close(fd)
             raise
+    except OSError as error:
+        busy = _busy_error(error)
+        if busy is not error:
+            raise busy from error
+        raise
     finally:
+        kernel.CloseHandle(metadata)
         if handle is not None:
             kernel.CloseHandle(handle)
 
@@ -116,6 +135,8 @@ class WindowsFileSource:
         buffer = ctypes.create_string_buffer(length)
         total = 0
         while total < length:
+            if observe_file(self._file) != self.observation:
+                raise OSError("Windows source changed before reading")
             received = wintypes.DWORD()
             if not kernel.ReadFile(handle, ctypes.byref(buffer, total), length - total,
                                    ctypes.byref(received), None):
