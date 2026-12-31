@@ -16,6 +16,7 @@ on:
       - 'packaging/windows/launcher_lifecycle.rs'
       - 'packaging/windows/launcher_probe.rs'
       - 'packaging/windows/webui_access.rs'
+      - 'packaging/windows/webui_acl.rs'
   workflow_dispatch:
 
 permissions:

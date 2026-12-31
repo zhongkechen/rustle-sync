@@ -8,6 +8,9 @@ use std::net::{SocketAddrV4, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[path = "webui_acl.rs"]
+mod acl_policy;
+
 const PREFIX: &str = "{\"webui\":{\"api_key\":\"";
 const SUFFIX: &str = "\"}}\n";
 
@@ -167,7 +170,12 @@ mod private_io {
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    const FILE_ALL_ACCESS: u32 = 0x1f01ff;
+    #[repr(C)]
+    struct AclSizeInformation {
+        ace_count: u32,
+        bytes_in_use: u32,
+        bytes_free: u32,
+    }
 
     #[repr(C)]
     struct SecurityAttributes {
@@ -224,7 +232,14 @@ mod private_io {
             control: *mut u16,
             revision: *mut u32,
         ) -> i32;
-        fn GetAce(acl: *mut c_void, index: u32, ace: *mut *mut c_void) -> i32;
+        fn IsValidAcl(acl: *mut c_void) -> i32;
+        fn IsValidSid(sid: *const c_void) -> i32;
+        fn GetAclInformation(
+            acl: *mut c_void,
+            info: *mut AclSizeInformation,
+            size: u32,
+            class: u32,
+        ) -> i32;
         fn EqualSid(first: *const c_void, second: *const c_void) -> i32;
     }
     #[link(name = "bcrypt")]
@@ -276,13 +291,32 @@ mod private_io {
         {
             return Err(io::Error::last_os_error());
         }
+        // The API writes a PSID into the caller-owned buffer; never read it
+        // as an unchecked address. Validate its extent before any SID API.
+        token_sid(&data)?;
         Ok(data)
+    }
+    fn token_sid(data: &[usize]) -> io::Result<&[u8]> {
+        let invalid = || io::Error::other("invalid Windows user SID");
+        let address = *data.first().ok_or_else(invalid)?;
+        let offset = address
+            .checked_sub(data.as_ptr() as usize)
+            .filter(|offset| *offset >= std::mem::size_of::<usize>() && *offset % 4 == 0)
+            .ok_or_else(invalid)?;
+        // SAFETY: data is fully initialized, aligned caller-owned storage.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data))
+        };
+        acl_policy::sid_bytes(bytes.get(offset..).ok_or_else(invalid)?).ok_or_else(invalid)
     }
     fn descriptor(directory: bool) -> io::Result<LocalAllocation> {
         let token = current_sid()?;
         let mut text = null_mut();
-        if unsafe { ConvertSidToStringSidW(token[0] as *const c_void, &mut text) } == 0 {
+        if unsafe { ConvertSidToStringSidW(token_sid(&token)?.as_ptr().cast(), &mut text) } == 0 {
             return Err(io::Error::last_os_error());
+        }
+        if text.is_null() {
+            return Err(io::Error::other("invalid Windows user SID"));
         }
         let _allocated = LocalAllocation(text.cast());
         let mut length = 0;
@@ -347,30 +381,49 @@ mod private_io {
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
+        // All three outputs are owned by the single security descriptor.
+        // Keep it alive for the entire check, including the bounded ACL view.
         let _sd = LocalAllocation(sd);
-        let sid = token[0] as *const c_void;
+        let sid = token_sid(&token)?;
         let mut control = 0u16;
         let mut revision = 0;
-        // A protected DACL with exactly one access-allowed ACE for this user.
-        if owner.is_null()
+        if sd.is_null()
+            || owner.is_null()
             || acl.is_null()
-            || unsafe { EqualSid(owner, sid) } == 0
+            || unsafe { IsValidSid(owner) } == 0
+            || unsafe { EqualSid(owner, sid.as_ptr().cast()) } == 0
             || unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } == 0
             || control & 0x1000 == 0
-            || unsafe { *acl.cast::<u16>().add(2) } != 1
+            || unsafe { IsValidAcl(acl) } == 0
         {
             return Err(invalid());
         }
-        let mut ace = null_mut();
-        if unsafe { GetAce(acl, 0, &mut ace) } == 0 {
+        let mut info = AclSizeInformation {
+            ace_count: 0,
+            bytes_in_use: 0,
+            bytes_free: 0,
+        };
+        // AclSizeInformation = 2. Use the OS-reported used size, not an
+        // unchecked ACE pointer or a length read through an arbitrary pointer.
+        if unsafe {
+            GetAclInformation(
+                acl,
+                &mut info,
+                std::mem::size_of::<AclSizeInformation>() as u32,
+                2,
+            )
+        } == 0
+            || info.ace_count != 1
+            || !(16..=u16::MAX as u32).contains(&info.bytes_in_use)
+        {
             return Err(invalid());
         }
-        let bytes = ace.cast::<u8>();
-        if unsafe { *bytes } != 0
-            || unsafe { *bytes.add(1) } != if directory { 3 } else { 0 }
-            || unsafe { *bytes.add(4).cast::<u32>() } != FILE_ALL_ACCESS
-            || unsafe { EqualSid(bytes.add(8).cast(), sid) } == 0
-        {
+        // SAFETY: GetSecurityInfo allocated the descriptor and returned the
+        // non-null ACL within it; IsValidAcl and GetAclInformation verified
+        // its structure and exact bytes in use. _sd retains the allocation.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(acl.cast::<u8>(), info.bytes_in_use as usize) };
+        if !acl_policy::private_acl_matches(bytes, sid, directory) {
             return Err(invalid());
         }
         Ok(())
