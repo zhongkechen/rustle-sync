@@ -9,6 +9,7 @@ pub mod startup_config;
 mod advanced;
 #[cfg(unix)]
 mod bencode;
+mod bridge_stream;
 #[cfg(unix)]
 pub mod cli;
 #[cfg(unix)]

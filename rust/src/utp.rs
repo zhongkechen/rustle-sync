@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, SocketAddrV6, UdpSocket};
-use std::os::unix::net::UnixStream;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Result};
 use rustix::net::{self, sockopt, AddressFamily, SocketType};
 
+use crate::bridge_stream::{self, BridgeStream};
 use crate::crypto::random;
 
 const DATA: u8 = 0;
@@ -184,7 +184,7 @@ impl ResetBudget {
 }
 
 type Links = BTreeMap<(SocketAddr, u16), mpsc::SyncSender<Packet>>;
-pub(crate) type Handler = Arc<dyn Fn(UnixStream, SocketAddr) + Send + Sync>;
+pub(crate) type Handler = Arc<dyn Fn(BridgeStream, SocketAddr) + Send + Sync>;
 pub(crate) type DatagramHandler = Arc<dyn Fn(&[u8], SocketAddr) -> Option<Vec<u8>> + Send + Sync>;
 
 pub(crate) fn wire_target(local: SocketAddr, remote: SocketAddr) -> SocketAddr {
@@ -385,7 +385,7 @@ impl Endpoint {
         }
     }
 
-    pub(crate) fn connect(self: &Arc<Self>, address: SocketAddr) -> Result<UnixStream> {
+    pub(crate) fn connect(self: &Arc<Self>, address: SocketAddr) -> Result<BridgeStream> {
         let id = u16::from_be_bytes(random());
         let (stream, bridge, receiver) = self.register(address, id)?;
         match self.handshake(address, id, &receiver) {
@@ -441,10 +441,10 @@ impl Endpoint {
         &self,
         address: SocketAddr,
         id: u16,
-    ) -> Result<(UnixStream, UnixStream, mpsc::Receiver<Packet>)> {
+    ) -> Result<(BridgeStream, BridgeStream, mpsc::Receiver<Packet>)> {
         let mut links = self.links.lock().unwrap();
         ensure!(can_open(&links, address, id), "uTP connection unavailable");
-        let (app, bridge) = UnixStream::pair()?;
+        let (app, bridge) = bridge_stream::pair()?;
         bridge.set_nonblocking(true)?;
         let (sender, receiver) = mpsc::sync_channel(512);
         links.insert((address, id), sender);
@@ -517,7 +517,7 @@ impl Rtt {
 }
 
 struct Connection {
-    bridge: UnixStream,
+    bridge: BridgeStream,
     send_id: u16,
     ack: u16,
     next: u16,
@@ -541,7 +541,7 @@ struct Connection {
 }
 
 impl Connection {
-    fn new(bridge: UnixStream, send_id: u16, ack: u16, next: u16, window: usize) -> Self {
+    fn new(bridge: BridgeStream, send_id: u16, ack: u16, next: u16, window: usize) -> Self {
         Self {
             bridge,
             send_id,
@@ -568,7 +568,7 @@ impl Connection {
     }
 
     fn from_handshake(
-        bridge: UnixStream,
+        bridge: BridgeStream,
         id: u16,
         socket: &UdpSocket,
         address: SocketAddr,
@@ -968,7 +968,7 @@ mod tests {
 
     impl AckFixture {
         fn new(first: u16, count: u16) -> Self {
-            let (_app, bridge) = UnixStream::pair().unwrap();
+            let (_app, bridge) = bridge_stream::pair().unwrap();
             let send = UdpSocket::bind("127.0.0.1:0").unwrap();
             let recv = UdpSocket::bind("127.0.0.1:0").unwrap();
             recv.set_read_timeout(Some(Duration::from_millis(100)))
@@ -1049,7 +1049,7 @@ mod tests {
     #[test]
     fn cumulative_ack_coalesces_a_wrapping_data_and_fin_batch() {
         let mut f = AckFixture::new(1, 0);
-        let (mut app, bridge) = UnixStream::pair().unwrap();
+        let (mut app, bridge) = bridge_stream::pair().unwrap();
         bridge.set_nonblocking(true).unwrap();
         f.conn.bridge = bridge;
         f.conn.ack = 65533;
@@ -1077,7 +1077,7 @@ mod tests {
     #[test]
     fn out_of_order_data_sacks_immediately_then_coalesces_gap_repair() {
         let mut f = AckFixture::new(1, 0);
-        let (mut app, bridge) = UnixStream::pair().unwrap();
+        let (mut app, bridge) = bridge_stream::pair().unwrap();
         bridge.set_nonblocking(true).unwrap();
         f.conn.bridge = bridge;
         f.conn.ack = 9;
@@ -1278,7 +1278,7 @@ mod tests {
     #[test]
     fn initial_state_only_establishes_sequence_window_without_data_ack() {
         let f = AckFixture::new(1, 0);
-        let (_app, bridge) = UnixStream::pair().unwrap();
+        let (_app, bridge) = bridge_stream::pair().unwrap();
         let mut state = incoming_packet(STATE, 7, 0, 1, b"");
         state.window = 8048;
         state.delay = 10000;
@@ -1300,7 +1300,7 @@ mod tests {
     #[test]
     fn initial_data_reply_is_delivered_and_acknowledged_normally() {
         let f = AckFixture::new(1, 0);
-        let (mut app, bridge) = UnixStream::pair().unwrap();
+        let (mut app, bridge) = bridge_stream::pair().unwrap();
         bridge.set_nonblocking(true).unwrap();
         let initial = incoming_packet(DATA, 65535, 52, 1, b"initial");
         let mut conn =
@@ -1324,7 +1324,7 @@ mod tests {
     #[test]
     fn cumulative_ack_flushes_at_batch_bound_and_reacks_old_duplicates() {
         let mut f = AckFixture::new(1, 0);
-        let (mut app, bridge) = UnixStream::pair().unwrap();
+        let (mut app, bridge) = bridge_stream::pair().unwrap();
         bridge.set_nonblocking(true).unwrap();
         f.conn.bridge = bridge;
         f.conn.local_fin = true;

@@ -3659,7 +3659,7 @@ mod management_io_tests {
 
     #[test]
     fn pre_authentication_transport_failure_has_peer_io_context() -> Result<()> {
-        let (socket, remote) = std::os::unix::net::UnixStream::pair()?;
+        let (socket, remote) = crate::bridge_stream::pair()?;
         drop(remote);
         let key = ShareKey::generate(Some(2), None)?;
         let result = Tunnel::connect(
@@ -3676,7 +3676,7 @@ mod management_io_tests {
         // On macOS the kernel may reject setsockopt on a closed socket
         // before the greeting write. Compare the actual OS error with an
         // independent, identical socket setup rather than relaxing it.
-        let (mut control, closed) = std::os::unix::net::UnixStream::pair()?;
+        let (mut control, closed) = crate::bridge_stream::pair()?;
         drop(closed);
         let expected = control
             .set_write_timeout(Some(crate::wire::IO_TIMEOUT))
