@@ -91,6 +91,19 @@ jobs:
           & "$env:RUNNER_TEMP\windows-stream-policy.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Compare Rust and Python ordinary directory names on native NTFS
+        shell: pwsh
+        run: |
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
+          $drive = [IO.Path]::GetPathRoot($env:TEMP).Substring(0, 1)
+          $volume = Get-Volume -DriveLetter $drive
+          if ($volume.FileSystemType -ne 'NTFS') { throw 'Native name tests require NTFS' }
+          rustup run stable-x86_64-pc-windows-msvc rustc --edition 2024 e2e/platform/windows_names_probe.rs -o "$env:RUNNER_TEMP\windows-names-probe.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python e2e/platform/test_windows_names.py --rust-probe "$env:RUNNER_TEMP\windows-names-probe.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   rust-native-watch:
     name: Native Rust recursive Windows watcher
     runs-on: windows-2025
