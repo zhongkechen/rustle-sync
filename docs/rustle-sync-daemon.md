@@ -2,7 +2,7 @@
 
 English | [简体中文](rustle-sync-daemon.zh-CN.md)
 
-Install Rustle Sync on Linux or Apple Silicon macOS using one of the [Quick Start channels](../README.md#installation), or build from a checkout (`python3 -m pip install ./python` for Python; see the [Rust daemon guide](../rust/README.md) for a native build). Give each node its own state directory.
+Install Rustle Sync on Linux or Apple Silicon macOS using one of the [installation channels](installation.md), or build from a checkout (`python3 -m pip install ./python` for Python; see the [Rust daemon guide](../rust/README.md) for a native build). Give each node its own state directory.
 
 ```sh
 rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 127.0.0.1:8888

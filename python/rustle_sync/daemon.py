@@ -1363,6 +1363,14 @@ class Node:
             self._check_transfer_jobs()
             self.changed.wait(wait)
 
+    def _incoming_direct(self, folder_id, peer_id):
+        """Live authenticated sessions, not the UI's recent/online roster."""
+        if peer_id is None:
+            return False
+        with self.lock:
+            return any(kind in ("tcp", "utp") for kind, _ in
+                       self._active_incoming.get((folder_id, peer_id), ()))
+
     def _direct_upgrade_delay(self, failures: int) -> float:
         if self.direct_upgrade_interval <= 0:
             return 0.0
@@ -1413,27 +1421,49 @@ class Node:
                 addresses.update(dict.fromkeys(dht))
             tracker_snapshot = {}
             host_owner = {}
+            ambiguous_hosts = set()
             if config.usetracker:
                 for pid, info in self.tracker_peers.get(config.id, {}).items():
                     if now - info["seen"] < 600:
                         tracker_snapshot[pid] = dict(info)
                         pid_hex = pid.hex()
                         for h in info["hosts"]:
-                            host_owner.setdefault(h, pid_hex)
+                            if host_owner.setdefault(h, pid_hex) != pid_hex:
+                                ambiguous_hosts.add(h)
                         addresses.update(dict.fromkeys(info["hosts"]))
                 dht_only.difference_update(host_owner)
+            # A current LAN announcement can also identify a candidate. Do not
+            # suppress a manually configured/anonymous or ambiguous endpoint
+            # on the strength of another device's advertised address alone.
+            for host, pid in lan_peer_ids.items():
+                pid_hex = pid.hex()
+                if host_owner.setdefault(host, pid_hex) != pid_hex:
+                    ambiguous_hosts.add(host)
+            for host in ambiguous_hosts:
+                host_owner.pop(host, None)
         eligible = []
         idle_direct = set()
         now = time.monotonic()
         allow_tcp = "tcp" in self.tunnel_protocols
         allow_utp = not advanced and "utp" in self.tunnel_protocols and self.utp is not None
+        preferred_utp = set()
         with folder.lock:
+            if allow_utp:
+                for pid, info in tracker_snapshot.items():
+                    pid_hex = pid.hex()
+                    for host in (*info.get("utp_hosts", ()), *info["hosts"]):
+                        prior = folder.peers.get(f"utp:{host}", {})
+                        if prior.get("id") == pid_hex and prior.get("online") and prior.get("transport") == "utp":
+                            preferred_utp.add(pid_hex)
+                            break
             has_relayed_peer = any(
                 peer.get("online") and peer.get("transport") == "relay"
                 for peer in folder.peers.values()
             )
             if allow_tcp:
                 for host in addresses:
+                    if host_owner.get(host) in preferred_utp:
+                        continue
                     previous = folder.peers.get(host, {})
                     retry_at = previous.get("retry_at", 0)
                     upgrade_delay = self._direct_upgrade_delay(previous.get("failures", 0))
@@ -1447,7 +1477,28 @@ class Node:
                             eligible.append(host)
 
         direct_peer_ids = set(idle_direct)
+        outgoing_direct = {}
         tcp_failed_hosts = []
+        groups = {}
+        with folder.lock:
+            for host in eligible:
+                owner = host_owner.get(host)
+                groups.setdefault((owner, None) if owner else (None, host), []).append(host)
+            for (owner, _), hosts in groups.items():
+                if owner:
+                    hosts.sort(key=lambda h: not (
+                        folder.peers.get(h, {}).get("id") == owner
+                        and folder.peers[h].get("online")
+                        and folder.peers[h].get("transport") == "tcp"
+                    ))
+
+        def live_direct(owner):
+            if owner is None:
+                return False
+            if self._incoming_direct(config.id, owner):
+                return True
+            with folder.lock:
+                return bool(outgoing_direct.get(owner)) or owner in direct_peer_ids
 
         def sync_one(host):
             if self.stopping.is_set() or self.paused or config != folder.config:
@@ -1457,6 +1508,10 @@ class Node:
                 previous = folder.peers.get(host, {})
                 revision = folder.sync_revision
             try:
+                # A direct session can authenticate while this candidate is
+                # queued (including an independently configured known host).
+                if live_direct(host_owner.get(host)):
+                    return True, "", host_owner[host]
                 # The worker may have snapshotted this address before a
                 # Tracker observation pruned it. Recheck at the dial boundary
                 # without holding the node lock across blocking network I/O.
@@ -1465,20 +1520,34 @@ class Node:
                         if self._is_self_endpoint(host):
                             return False, "", None
 
+                authenticated = None
+
                 def mark_tcp_authenticated(peer_id, endpoint=host):
+                    nonlocal authenticated
                     with folder.lock:
+                        authenticated = peer_id
+                        outgoing_direct[peer_id] = outgoing_direct.get(peer_id, 0) + 1
                         folder.set_peer_endpoint(endpoint, {
                             "id": peer_id, "online": True, "lastseen": int(time.time()),
                             "transport": "tcp",
                         })
 
-                peer, idle = sync_peer(
-                    folder, address, port, self.name.encode(),
-                    track=self.track_socket, max_time_diff=self.sync_max_time_diff,
-                    lan_peer_id=lan_peer_ids.get(host),
-                    on_authenticated=mark_tcp_authenticated,
-                    **self._tunnel_compression_kwargs(),
-                )
+                try:
+                    peer, idle = sync_peer(
+                        folder, address, port, self.name.encode(),
+                        track=self.track_socket, max_time_diff=self.sync_max_time_diff,
+                        lan_peer_id=lan_peer_ids.get(host),
+                        on_authenticated=mark_tcp_authenticated,
+                        **self._tunnel_compression_kwargs(),
+                    )
+                    with folder.lock:
+                        direct_peer_ids.add(peer)
+                finally:
+                    if authenticated is not None:
+                        with folder.lock:
+                            outgoing_direct[authenticated] -= 1
+                            if not outgoing_direct[authenticated]:
+                                del outgoing_direct[authenticated]
             except TransferInterrupted:
                 return False, None, None
             except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
@@ -1510,41 +1579,54 @@ class Node:
             self._retire_relayed_peer(folder, peer, direct_host=host)
             return True, "", peer
 
-        error = ""
-        connected = bool(idle_direct)
-        if self.max_parallel_peers > 1 and len(eligible) > 1:
-            workers = min(self.max_parallel_peers, len(eligible))
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="rustle-sync-peer-sync") as pool:
-                futures = [pool.submit(sync_one, host) for host in eligible]
-                for future in futures:
-                    ok, err, pid_hex = future.result()
-                    if ok:
-                        connected = True
-                        if pid_hex:
-                            direct_peer_ids.add(pid_hex)
-                    elif err:
-                        error = err
-                for host, future in zip(eligible, futures):
-                    if not future.result()[0]:
-                        tcp_failed_hosts.append(host)
-        else:
-            for host in eligible:
+        def sync_group(owner, hosts):
+            # Independent peers remain parallel; alternative endpoints of
+            # one known peer are tried only until a direct route succeeds.
+            failures = []
+            error = ""
+            reached = None
+            if owner and owner in idle_direct:
+                return True, error, owner, failures
+            for host in hosts:
                 if self.stopping.is_set() or self.paused or config != folder.config:
                     break
-                owner_pid = host_owner.get(host)
-                if owner_pid and owner_pid in direct_peer_ids:
-                    continue
+                if live_direct(owner):
+                    return True, error, owner, failures
                 ok, err, pid_hex = sync_one(host)
                 if err is None:
                     break
                 if ok:
-                    connected = True
-                    if pid_hex:
-                        direct_peer_ids.add(pid_hex)
-                else:
-                    tcp_failed_hosts.append(host)
-                    if err:
-                        error = err
+                    # The observed identity, not merely the Tracker claim,
+                    # must match before suppressing other endpoints.
+                    if owner is None or pid_hex == owner:
+                        return True, error, pid_hex, failures
+                    # The endpoint may have been reassigned. Still record
+                    # the real peer and keep trying the advertised owner.
+                    reached = pid_hex
+                    continue
+                failures.append(host)
+                if err:
+                    error = err
+            return reached is not None, error, reached, failures
+
+        error = ""
+        connected = bool(idle_direct)
+        work = [(owner, hosts) for (owner, _), hosts in groups.items()]
+        if self.max_parallel_peers > 1 and len(work) > 1:
+            with ThreadPoolExecutor(max_workers=min(self.max_parallel_peers, len(work)),
+                                    thread_name_prefix="rustle-sync-peer-sync") as pool:
+                results = [pool.submit(sync_group, owner, hosts) for owner, hosts in work]
+                results = [future.result() for future in results]
+        else:
+            results = [sync_group(owner, hosts) for owner, hosts in work]
+        for ok, err, pid_hex, failures in results:
+            tcp_failed_hosts.extend(failures)
+            if ok:
+                connected = True
+                if pid_hex:
+                    direct_peer_ids.add(pid_hex)
+            elif err:
+                error = err
 
         # Try direct uTP v1 (including Tracker utp_list NAT hole punching) for peers not yet synced via TCP.
         if (
@@ -1555,21 +1637,22 @@ class Node:
         ):
             utp_candidates = []
             utp_owner = {}
+            ambiguous_utp = set()
             for pid_bytes, info in tracker_snapshot.items():
                 pid_hex = pid_bytes.hex()
                 if pid_hex in direct_peer_ids:
                     continue
-                with folder.lock:
-                    inc = folder.peers.get(f"incoming:{pid_hex}", {})
-                    inc_direct = bool(inc.get("online") and inc.get("transport") in ("tcp", "utp"))
-                if inc_direct:
+                if self._incoming_direct(config.id, pid_hex):
                     connected = True
                     direct_peer_ids.add(pid_hex)
                     continue
                 for u_host in info.get("utp_hosts", ()):
                     utp_candidates.append(u_host)
-                    utp_owner.setdefault(u_host, pid_hex)
-            extra_utp = addresses if not allow_tcp else tcp_failed_hosts
+                    if utp_owner.setdefault(u_host, pid_hex) != pid_hex:
+                        ambiguous_utp.add(u_host)
+            extra_utp = addresses if not allow_tcp else [
+                *tcp_failed_hosts, *(h for h in addresses if host_owner.get(h) in preferred_utp),
+            ]
             for host in extra_utp:
                 if host in dht_only:
                     with self.lock:
@@ -1579,14 +1662,25 @@ class Node:
                 if owner_pid and owner_pid in direct_peer_ids:
                     continue
                 utp_candidates.append(host)
-                if owner_pid:
-                    utp_owner.setdefault(host, owner_pid)
+                if owner_pid and utp_owner.setdefault(host, owner_pid) != owner_pid:
+                    ambiguous_utp.add(host)
+            for host in ambiguous_utp:
+                utp_owner.pop(host, None)
             now = time.monotonic()
-            for target in dict.fromkeys(utp_candidates):
+            with folder.lock:
+                utp_candidates = sorted(dict.fromkeys(utp_candidates), key=lambda h: not (
+                    utp_owner.get(h) is not None
+                    and folder.peers.get(f"utp:{h}", {}).get("id") == utp_owner[h]
+                    and folder.peers[f"utp:{h}"].get("online")
+                ))
+            for target in utp_candidates:
                 if self.stopping.is_set() or self.paused or config != folder.config:
                     break
                 owner_pid = utp_owner.get(target)
                 if owner_pid and owner_pid in direct_peer_ids:
+                    continue
+                if self._incoming_direct(config.id, owner_pid):
+                    connected = True
                     continue
                 utp_key = f"utp:{target}"
                 with folder.lock:
@@ -1692,8 +1786,8 @@ class Node:
                 pid_hex = pid_bytes.hex()
                 if pid_hex in direct_peer_ids:
                     continue
-                with folder.lock:
-                    incoming_active = bool(folder.peers.get(f"incoming:{pid_hex}", {}).get("online"))
+                with self.lock:
+                    incoming_active = bool(self._active_incoming.get((config.id, pid_hex)))
                 if incoming_active:
                     connected = True
                     continue
