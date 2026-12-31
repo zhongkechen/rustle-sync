@@ -139,6 +139,40 @@ class DashboardTests(DaemonTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"/gui/app.js", body)
 
+    @requires_version("v2", feature="web")
+    def test_two_local_api_key_instances_are_isolated(self):
+        # Exercise the existing management contract that Windows launchers
+        # will rely on, using two real backend processes (not OS accounts).
+        keys = [secrets.token_hex(32), secrets.token_hex(32)]
+        nodes = [
+            self.start_node(f"private-ui-{i}", api_key=key,
+                            webui={"api_key": key}, device_name=f"Private UI {i}")
+            for i, key in enumerate(keys)
+        ]
+
+        def check():
+            for i, node in enumerate(nodes):
+                status, _, assets = raw_request(node.http_port, "GET", "/gui/")
+                self.assertEqual(status, 200)
+                self.assertIn(b"/gui/app.js", assets)
+                self.assertFalse(any(key.encode() in assets for key in keys))
+                for route in ("/api/v2/client", "/api/v2/client/settings"):
+                    for headers in ({}, {"X-Api-Key": keys[1 - i]}):
+                        status, _, body = raw_request(node.http_port, "GET", route, headers=headers)
+                        self.assertEqual(status, 401)
+                        self.assertFalse(any(key.encode() in body for key in keys))
+                    status, _, body = raw_request(node.http_port, "GET", route,
+                                                  headers={"X-Api-Key": keys[i]})
+                    self.assertEqual(status, 200)
+                    self.assertFalse(any(key.encode() in body for key in keys))
+                self.assertEqual(node.http("GET", "client/settings")["devicename"], f"Private UI {i}")
+
+        check()
+        nodes[0].stop()
+        self.assertEqual(nodes[1].http("GET", "client/settings")["devicename"], "Private UI 1")
+        nodes[0].start(10)
+        check()
+
     @requires_browser
     @requires_version("v2", feature="web")
     def test_browser_api_key_is_not_retained_in_web_storage(self):
