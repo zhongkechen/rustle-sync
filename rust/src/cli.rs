@@ -178,7 +178,7 @@ fn quoted_name(raw: &[u8]) -> String {
 
 /// Run a direct peer operation.
 pub fn run(args: Direct) -> Result<()> {
-    let key = ShareKey::parse(&fs::read_to_string(&args.key_file)?)?;
+    let key = ShareKey::parse(&crate::startup_config::read_key_file(&args.key_file)?)?;
     let peer = peer_id(args.peer_id_file.as_deref())?;
     let scratch = tempfile::Builder::new().prefix("rustle-cli-").tempdir()?;
     match args.command {

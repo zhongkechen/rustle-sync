@@ -26,6 +26,7 @@ try {
         & $cli --help
         & $python -m unittest discover -s (Join-Path $repository 'python\tests') -p 'test_portable_cli.py' -v
         & $python -m unittest discover -s (Join-Path $repository 'python\tests') -p 'test_sample_config.py' -v
+        & $python (Join-Path $PSScriptRoot 'test_text_contract.py') $cli
     } finally {
         Pop-Location
     }

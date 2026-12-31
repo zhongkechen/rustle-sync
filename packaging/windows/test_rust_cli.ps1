@@ -48,6 +48,7 @@ try {
         & $binary --help
         & $binary serve --dump-sample-config
         & $binary serve --print-config
+        python (Join-Path $PSScriptRoot 'test_text_contract.py') $binary
     } finally {
         Pop-Location
     }

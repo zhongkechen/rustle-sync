@@ -3,11 +3,40 @@
 """Validate startup JSON before opening storage or starting the daemon."""
 
 import ipaddress
+import json
 import math
 import re
 
 
 CONFIG_COMMENT = re.compile(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', re.S)
+
+
+def read_utf8(path, *, kind):
+    """Decode the entire file before discarding comments, never echo input bytes."""
+    try:
+        return path.read_bytes().decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError(f"Invalid UTF-8 {kind} file") from None
+
+
+def read_config(path):
+    content = read_utf8(path, kind="startup configuration")
+    try:
+        result = json.loads(CONFIG_COMMENT.sub(lambda match: match[1] or " ", content))
+        # Python accepts isolated escaped surrogates; Rust and UTF-8 output do not.
+        json.dumps(result, ensure_ascii=False).encode("utf-8")
+    except ValueError:
+        raise ValueError("Invalid startup JSON configuration") from None
+    return result
+
+
+def read_key_file(path):
+    # Keys are ASCII tokens inside the UTF-8 file format, not arbitrary
+    # Unicode strings. Strip ASCII whitespace, after removing one leading BOM.
+    try:
+        return read_utf8(path, kind="key").encode("ascii").strip()
+    except UnicodeEncodeError:
+        raise ValueError("Invalid ASCII key file") from None
 
 
 SAMPLE_CONFIG = """// Rustle Sync sample configuration (JSON with // and /* */ comments).
