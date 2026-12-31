@@ -47,3 +47,6 @@ mod udp_limits;
 mod utp;
 #[cfg(unix)]
 mod wire;
+
+#[cfg(test)]
+mod windows_stream_policy;
