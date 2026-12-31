@@ -87,42 +87,42 @@ class MetricSemanticsTests(unittest.TestCase):
         self.assertEqual(samples[4]["disk_used_bytes"], 4)
 
 
-@unittest.skipUnless(sys.platform == "win32", "native Windows only")
-class NativeWindowsTests(unittest.TestCase):
-    def test_native_process_and_capacity_used_by_sampler(self):
-        with TemporaryDirectory(prefix="rustle-metrics-文件-") as directory:
-            capacity = windows_metrics.disk_capacity(directory)
-            total, used, available = capacity
-            self.assertGreater(total, 0)
-            self.assertEqual(total, used + available)
-            self.assertIsNone(windows_metrics.disk_capacity(Path(directory) / "missing"))
-            diag = sampler(directory)
-            diag.sample_metrics()
-            read, written = windows_metrics.process_disk_io()
-            cpu = windows_metrics.process_cpu_seconds()
-            payload = b"x" * (256 * 1024)
-            with (Path(directory) / "fixture").open("w+b", buffering=0) as stream:
-                self.assertEqual(stream.write(payload), len(payload))
-                os.fsync(stream.fileno())
-                stream.seek(0)
-                self.assertEqual(stream.read(), payload)
-            new_read, new_written = windows_metrics.process_disk_io()
-            self.assertGreaterEqual(new_read - read, len(payload))
-            self.assertGreaterEqual(new_written - written, len(payload))
-            deadline = time.monotonic() + 0.3
-            value = 7
-            while time.monotonic() < deadline:
-                for _ in range(1000):
-                    value = (value * 17 + 3) & 0xFFFFFFFF
-            self.assertGreater(windows_metrics.process_cpu_seconds(), cpu)
-            diag.sample_metrics()
-            first, second = diag.metrics()["samples"]
-            for key in ("cpu_percent", "disk_read_bps", "disk_write_bps"):
-                self.assertIsNone(first[key])
-                self.assertGreater(second[key], 0)
-            self.assertEqual(second["disk_total_bytes"], total)
-            self.assertGreaterEqual(second["disk_used_bytes"], 0)
-            print("Windows native diagnostic probe: CPU advanced, read/write deltas >= 256 KiB, capacity consistent")
+if sys.platform == "win32":
+    class NativeWindowsTests(unittest.TestCase):
+        def test_native_process_and_capacity_used_by_sampler(self):
+            with TemporaryDirectory(prefix="rustle-metrics-文件-") as directory:
+                capacity = windows_metrics.disk_capacity(directory)
+                total, used, available = capacity
+                self.assertGreater(total, 0)
+                self.assertEqual(total, used + available)
+                self.assertIsNone(windows_metrics.disk_capacity(Path(directory) / "missing"))
+                diag = sampler(directory)
+                diag.sample_metrics()
+                read, written = windows_metrics.process_disk_io()
+                cpu = windows_metrics.process_cpu_seconds()
+                payload = b"x" * (256 * 1024)
+                with (Path(directory) / "fixture").open("w+b", buffering=0) as stream:
+                    self.assertEqual(stream.write(payload), len(payload))
+                    os.fsync(stream.fileno())
+                    stream.seek(0)
+                    self.assertEqual(stream.read(), payload)
+                new_read, new_written = windows_metrics.process_disk_io()
+                self.assertGreaterEqual(new_read - read, len(payload))
+                self.assertGreaterEqual(new_written - written, len(payload))
+                deadline = time.monotonic() + 0.3
+                value = 7
+                while time.monotonic() < deadline:
+                    for _ in range(1000):
+                        value = (value * 17 + 3) & 0xFFFFFFFF
+                self.assertGreater(windows_metrics.process_cpu_seconds(), cpu)
+                diag.sample_metrics()
+                first, second = diag.metrics()["samples"]
+                for key in ("cpu_percent", "disk_read_bps", "disk_write_bps"):
+                    self.assertIsNone(first[key])
+                    self.assertGreater(second[key], 0)
+                self.assertEqual(second["disk_total_bytes"], total)
+                self.assertGreaterEqual(second["disk_used_bytes"], 0)
+                print("Windows native diagnostic probe: CPU advanced, read/write deltas >= 256 KiB, capacity consistent")
 
 
 if __name__ == "__main__":
