@@ -40,6 +40,7 @@ mod peer;
 mod rate;
 #[cfg(unix)]
 mod relay;
+mod socket_wait;
 mod storage_lock;
 mod tcp_listener;
 #[cfg(unix)]

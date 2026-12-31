@@ -130,17 +130,17 @@ impl Output {
         false
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.control.stopped.load(Ordering::Acquire)
+    }
+
     pub(crate) fn close(&self) {
         self.control.close();
     }
 }
 
 pub(crate) fn keepalive(socket: &TcpStream) {
-    use rustix::net::sockopt;
-    let _ = sockopt::set_socket_keepalive(socket, true);
-    let _ = sockopt::set_tcp_keepidle(socket, Duration::from_secs(120));
-    let _ = sockopt::set_tcp_keepintvl(socket, Duration::from_secs(15));
-    let _ = sockopt::set_tcp_keepcnt(socket, 3);
+    crate::socket_wait::configure_keepalive(socket);
 }
 
 #[cfg(test)]
