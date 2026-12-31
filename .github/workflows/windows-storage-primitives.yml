@@ -2,7 +2,7 @@ name: Windows storage primitives
 
 on:
   pull_request:
-    branches: [master, windows/shared-storage-primitives, windows/bounded-piece-source]
+    branches: [master]
     paths:
       - '.github/workflows/windows-storage-primitives.yml'
       - 'e2e/platform/**'
