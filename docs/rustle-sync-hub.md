@@ -8,7 +8,7 @@ The Tracker and Relay limit connections, pending routes, stored discovery record
 
 ## Try it locally
 
-Install Rustle Sync as described in the [README](../README.md#installation). Start the Hub in one terminal:
+Install Rustle Sync as described in the [installation guide](installation.md). Start the Hub in one terminal:
 
 ~~~sh
 rustle-sync hub --tracker 127.0.0.1:3000 --relay 127.0.0.1:3001 --conf 127.0.0.1:8080

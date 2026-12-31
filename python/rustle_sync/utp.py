@@ -38,6 +38,8 @@ UTP_MAX_CWND_INCREASE = 3000   # BEP 29 MAX_CWND_INCREASE_PACKETS_PER_RTT
 UTP_BASE_DELAY_WINDOW = 120.0
 UTP_MIN_RTO = 0.25
 UTP_MAX_RTO = 3.0
+UTP_MAX_TRANSMISSIONS = 12
+UTP_FAST_RETRANSMIT_INTERVAL = 0.05
 UTP_KEEPALIVE_INTERVAL = 15.0
 UTP_IDLE_TIMEOUT = 45.0
 UTP_HALF_CLOSE_TIMEOUT = 8.0
@@ -467,6 +469,12 @@ class UtpEndpoint:
 
     def _handle_ack(self, conn: _UtpConn, pkt: UtpPacket, now: float) -> None:
         conn.peer_wnd = pkt.wnd_size
+        if not conn.inflight:
+            return
+        # Ignore stale/future ACKs outside the bounded send sequence range.
+        oldest = next(iter(conn.inflight))
+        if _seq_diff(pkt.ack_nr, (oldest - 1) & 0xFFFF) < 0 or _seq_diff(conn.seq_nr, pkt.ack_nr) <= 0:
+            return
         acked_bytes = 0
         acked_any = False
 
@@ -474,10 +482,12 @@ class UtpEndpoint:
         for seq in list(conn.inflight):
             if _seq_diff(pkt.ack_nr, seq) >= 0:
                 entry = conn.inflight.pop(seq)
-                acked_bytes += max(1, len(entry.payload))
                 acked_any = True
-                if entry.transmissions == 1:
-                    conn.update_rtt(now - entry.sent_at)
+                # SACK already credited these bytes and the first RTT sample.
+                if not entry.sacked:
+                    acked_bytes += max(1, len(entry.payload))
+                    if entry.transmissions == 1:
+                        conn.update_rtt(now - entry.sent_at)
 
         # SACK bitmask processing (BEP 29 extension type 1)
         sacked_count = 0
@@ -490,10 +500,13 @@ class UtpEndpoint:
                     if val & (1 << bit_idx):
                         s_seq = (base + byte_idx * 8 + bit_idx) & 0xFFFF
                         entry = conn.inflight.get(s_seq)
-                        if entry is not None and not entry.sacked:
-                            entry.sacked = True
-                            acked_bytes += max(1, len(entry.payload))
-                        sacked_count += 1
+                        if entry is not None:
+                            sacked_count += 1
+                            if not entry.sacked:
+                                entry.sacked = True
+                                acked_bytes += max(1, len(entry.payload))
+                                if entry.transmissions == 1:
+                                    conn.update_rtt(now - entry.sent_at)
 
         if acked_bytes > 0:
             conn.update_ledbat(pkt.timestamp_diff_us, acked_bytes, now)
@@ -514,7 +527,8 @@ class UtpEndpoint:
                     key=lambda e: _seq_diff(e.seq_nr, (pkt.ack_nr + 1) & 0xFFFF),
                     default=None,
                 )
-                if oldest is not None and now - oldest.sent_at >= 0.05:
+                if (oldest is not None and oldest.transmissions < UTP_MAX_TRANSMISSIONS
+                        and now - oldest.sent_at >= UTP_FAST_RETRANSMIT_INTERVAL):
                     conn.cwnd = max(UTP_MIN_CWND, conn.cwnd // 2)
                     oldest.sent_at = now
                     oldest.transmissions += 1
@@ -759,7 +773,7 @@ class UtpEndpoint:
                         conn.failed = True
                         self._teardown_conn(conn, send_reset=False)
                         break
-                    if entry.transmissions >= 12:
+                    if entry.transmissions >= UTP_MAX_TRANSMISSIONS:
                         conn.failed = True
                         self._teardown_conn(conn, send_reset=True)
                         break
