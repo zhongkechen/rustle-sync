@@ -46,15 +46,32 @@ reported as unrepresentable. A caller must treat absent or changed
 observations as requiring verification, not as authorizing re-signing,
 deletion or overwriting data.
 
-Before enabling a Windows scan, a subsequent patch must establish a
-stable volume GUID, full root ID and exact registered `.sync/ID`
-continuity independent of the drive letter; reject absent/replaced
-roots and unknown IDs; and define persistence for unrepresentable full
-file IDs without aliasing existing signed records. A serial number alone
-is not an authenticated volume identity. The present probe deliberately
-does not write fingerprints or enable automatic root revalidation
-on Windows. The platform's directory, symlink and reparse semantics,
-metadata, staging and handle-based writes remain separate work.
+## Root directory identity (second slice)
+
+The root helper opens an absolute terminal directory for observation, requesting
+FILE_LIST_DIRECTORY to enforce sharing (without actually enumerating), with
+`OPEN_REPARSE_POINT`, `OPEN_NO_RECALL` and `BACKUP_SEMANTICS`, refusing
+provider-managed, non-directory, delete-pending, unknown and reparse-point
+observations. It obtains the local NTFS volume GUID from the same handle
+(using `GetFinalPathNameByHandleW` with `VOLUME_NAME_GUID`), checks the filesystem
+type, and reads the full FILE_ID_INFO identity twice. The lossless observation
+token is lowercase `guid:16-hex-digit-volume-serial:32-hex-digit-file-id`
+with the original 16 bytes in order. Zero identities are rejected; no
+drive number, path, truncation or hash substitutes for native identity.
+
+A caller can require exact equality with a previously registered token.
+Missing or replaced roots fail closed, while a same-volume rename preserves
+the observed identity after reopening. A handle remains pinned without delete
+sharing until released. Do not log real local identity tokens. These are
+local observations, not wire identifiers or a new v1 persistence field.
+
+The caller still needs trusted ancestor traversal, exact registered
+`.sync/ID` continuity, authenticated private state and a migration/persistence
+design for wider fingerprints. A matching volume GUID and directory ID alone
+do not prove share ownership or authorize scanning, deletion or replacement.
+There is no Windows daemon integration yet. Physical volume remounts, drive
+letter reassignment, cross-volume movement and stopped-volume daemon handoff
+are not verified.
 
 ## Test the primitives
 
@@ -73,7 +90,8 @@ vectors, and matching native file observations across edits and replacement.
 The actual NTFS test may observe a wide identity: it compares the complete
 raw identity and requires both platforms' projections to refuse it
 consistently. On Unix the standalone runner explicitly skips the native
-Windows observation case. The Windows CI job requires all nine cases.
+Windows observation case. The native root probe also tests same-volume rename, independent-process registration/reopen,
+rename denial while pinned, replacement and junction refusal. Windows CI requires all eleven cases.
 These results cannot be counted as sync, cross-OS interoperability or
 state-volume compatibility.
 
@@ -112,3 +130,30 @@ It does not register a cloud provider or simulate its behavior by
 changing flags on a user's files. Real provider/root detection and
 hydration/dehydration/rename/delete lifecycle acceptance (e.g. OneDrive)
 remain necessary before enabling the Windows scanner.
+
+### Local directory browsing
+
+The read-only Windows browse foundation reuses the native NTFS identity
+primitive for every ancestor. It refuses non-ordinary server paths and
+junction/provider entries, and rejects short-name aliases when the native
+normalized display spelling differs. It holds the opened directory handles,
+validates the configured root and excluded directories by complete native
+identity chains (including overlap in either direction), and enumerates
+entries directly through the pinned directory handle. No child is followed.
+Returns ordinary drive paths, current volume free bytes available to caller,
+and read/add/traverse access observations without writing probe files. The
+list is a point-in-time view, not authorization to install files or update
+sync state. Child reparse/provider/invalid names are omitted from the
+ordinary directory listing.
+
+A future caller supplies the explicit configured browsing root; the fixed
+local drive enumeration lets that caller select a drive when no restricted
+root is configured. UNC syntax remains distinct but native network-share I/O
+is explicitly unsupported, never attempted as a fallback. This does not
+enable the full native daemon, adddir, persisted configuration, browser
+workflow, signed-state writes, or real cross-host UNC acceptance. The
+existing native storage probe tests both implementations with actual NTFS
+folders, spaces/Unicode names, ACL-denied add access, fixed drive enumeration,
+identity-restricted and excluded roots, junction exclusion, and rejects
+unavailable UNC before network I/O. A second-drive contents test and 8.3
+alias test can only be claimed when the runner provides those facilities.

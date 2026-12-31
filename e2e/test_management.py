@@ -7,7 +7,6 @@ from contextlib import closing
 from hashlib import sha1, shake_256
 import json
 import os
-import pwd
 import socket
 import sqlite3
 import sys
@@ -55,10 +54,18 @@ class ManagementTests(DaemonTestCase):
                              "install": "standalone", "placeholders_enabled": True}})
             code, system = call("getsysteminfo")
             self.assertEqual(code, 200)
-            try:
-                username = pwd.getpwuid(os.geteuid()).pw_name
-            except KeyError:
-                username = ""
+            if sys.platform == "win32":
+                # Native login identity, not a POSIX uid or an environment hint.
+                try:
+                    username = os.getlogin()
+                except OSError:
+                    username = ""
+            else:
+                import pwd
+                try:
+                    username = pwd.getpwuid(os.geteuid()).pw_name
+                except KeyError:
+                    username = ""
             self.assertEqual(system, {"status": 200, "value": {
                 "os": "macos" if sys.platform == "darwin" else sys.platform,
                 "hostname": socket.gethostname(), "language": "zh-CN", "username": username}})
@@ -574,6 +581,10 @@ class ManagementTests(DaemonTestCase):
         counters = node.http("POST", "client/session/reset", {})
         self.assertEqual(counters["completed_tunnels"], 0)
         self.assertEqual(counters["completed_outbound_tunnels"], 0)
+        self.assertEqual(counters["outbound_contacts"], dict.fromkeys((
+            "direct_attempts", "direct_failures", "direct_reconciled",
+            "direct_skipped", "relay_attempts", "relay_deferrals", "worker_threads",
+        ), 0))
         self.assertGreater(counters["since"], 0)
         wait_until(lambda: node.http("GET", "debug/metrics")["samples"])
         self.assertTrue(node.http("GET", "debug/log.json")["lines"])

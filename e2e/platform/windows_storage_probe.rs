@@ -6,10 +6,22 @@
 #[path = "../../rust/src/storage_lock.rs"]
 mod storage_lock;
 #[cfg(windows)]
+#[path = "../../rust/src/windows_browse.rs"]
+mod windows_browse;
+#[cfg(windows)]
 #[path = "../../rust/src/windows_file_io.rs"]
 mod windows_file_io;
 #[path = "../../rust/src/windows_identity.rs"]
 mod windows_identity;
+#[cfg(windows)]
+#[path = "../../rust/src/windows_install.rs"]
+mod windows_install;
+#[cfg(windows)]
+#[path = "../../rust/src/windows_names.rs"]
+mod windows_names;
+#[cfg(windows)]
+#[path = "../../rust/src/folder/windows_paths.rs"]
+mod windows_paths;
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
@@ -17,6 +29,75 @@ use std::path::Path;
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     let mode = args.get(1).and_then(|arg| arg.to_str()).unwrap_or("");
+    #[cfg(windows)]
+    if mode == "browse-drives" {
+        match windows_browse::local_drive_roots() {
+            Ok(roots) => roots.iter().for_each(|root| println!("{root}")),
+            Err(error) => {
+                eprintln!("drive browse refused: {error}");
+                std::process::exit(4);
+            }
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if mode == "browse" {
+        let root = args[3].to_str().unwrap();
+        let excluded: Vec<String> = args[4..]
+            .iter()
+            .map(|arg| arg.to_str().unwrap().to_owned())
+            .collect();
+        match windows_browse::browse(args[2].to_str().unwrap(), root, &excluded) {
+            Ok((path, available, read, write, exec, rows)) => {
+                println!(
+                    "{path}\t{available}\t{}\t{}\t{}",
+                    read as u8, write as u8, exec as u8
+                );
+                for (kind, name, path) in rows {
+                    println!("{kind}\t{name}\t{path}");
+                }
+            }
+            Err(error) => {
+                eprintln!("directory browse refused: {error}");
+                std::process::exit(4);
+            }
+        }
+        return;
+    }
+    if mode == "root-token" {
+        for line in io::stdin().lock().lines() {
+            let line = line.unwrap();
+            let parts: Vec<_> = line.split_whitespace().collect();
+            let mut id = [0; 16];
+            for (index, pair) in parts[2].as_bytes().chunks_exact(2).enumerate() {
+                id[index] = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+            }
+            println!(
+                "{}",
+                windows_identity::root_token(parts[0], parts[1].parse().unwrap(), id)
+                    .unwrap_or_else(|_| "unknown".to_owned())
+            );
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if mode == "root-observe" || mode == "root-verify" || mode == "root-hold" {
+        let expected = args.get(3).and_then(|arg| arg.to_str());
+        match windows_identity::open_root(Path::new(&args[2]), expected) {
+            Ok((_pinned, token)) => {
+                println!("{token}");
+                io::stdout().flush().unwrap();
+                if mode == "root-hold" {
+                    io::stdin().read_exact(&mut [0u8]).unwrap();
+                }
+            }
+            Err(error) => {
+                eprintln!("root refused: {error}");
+                std::process::exit(4);
+            }
+        }
+        return;
+    }
     if mode == "source-policy" {
         for line in io::stdin().lock().lines() {
             let line = line.unwrap();
@@ -102,6 +183,37 @@ fn main() {
                 io::ErrorKind::WouldBlock => 3,
                 io::ErrorKind::Unsupported => 5,
                 _ => 4,
+            });
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if mode.starts_with("install") {
+        let result = (|| -> io::Result<()> {
+            let parent = windows_install::WindowsInstallParent::open(Path::new(&args[2]))?;
+            let mut expected = parent.identity();
+            if mode == "install-wrong" {
+                expected.1[0] ^= 1;
+            }
+            if mode == "install-hold" {
+                println!("pinned");
+                io::stdout().flush()?;
+                io::stdin().read_exact(&mut [0u8])?;
+            }
+            let data = vec![0x5a; 1_048_577];
+            parent.install_verified(
+                expected,
+                args[3].to_str().unwrap(),
+                args[4].to_str().unwrap(),
+                &data,
+            )
+        })();
+        if let Err(error) = result {
+            eprintln!("installation refused: {error}");
+            std::process::exit(if error.kind() == io::ErrorKind::WouldBlock {
+                3
+            } else {
+                4
             });
         }
         return;

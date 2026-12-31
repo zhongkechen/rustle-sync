@@ -2,11 +2,9 @@
 
 """Received permissions must keep managed files readable on Linux."""
 
-import grp
 import json
 import os
 from pathlib import Path
-import pwd
 from stat import S_IMODE
 import subprocess
 import sys
@@ -118,6 +116,11 @@ class FilePermissionTests(DaemonTestCase):
                 self.check_signed_versions(mode)
 
     def check_signed_versions(self, mode):
+        # Keep the full POSIX assertion and report an unavailable
+        # prerequisite when the Windows replacement test is not yet ported.
+        import grp
+        import pwd
+
         writer = self.start_node(f"acl-writer-{mode}", posix_fs_acl_mode=mode)
         reader = self.start_node(f"acl-reader-{mode}", command=self.peer_command, posix_fs_acl_mode=mode)
         share = writer.add("ab")
