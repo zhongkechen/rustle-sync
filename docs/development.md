@@ -20,7 +20,7 @@ brew install openssl@3
 bash packaging/macos/build-dmg.sh
 ```
 
-The build writes `dist/rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` checksum. For standalone Linux source builds, see [the Linux packaging guide](../packaging/linux/README.md). Development builds are not release packages; for released installations see [Quick Start](../README.md#installation).
+The build writes `dist/rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` checksum. For standalone Linux source builds, see [the Linux packaging guide](../packaging/linux/README.md). Development builds are not release packages; for released installations see [installation guide](installation.md).
 
 Maintain shared packaging inputs under [`resources/`](../resources/): Web UI files in [`assets/`](../resources/assets/) and the canonical SQLite schema in [`sql/`](../resources/sql/). Python and Rust link to these inputs from their source trees and bundle them in their distributions. Container builds under [`packaging/containers/`](../packaging/containers/) copy the inputs directly from this directory. For development on Windows, clone with Git symlink support enabled.
 
@@ -670,7 +670,7 @@ Before a release, verify the proposed event locally without creating a tag or up
 
 ```bash
 python3 packaging/check_release_version.py
-python3 packaging/check_release_version.py --tag v0.6.0 --ref refs/tags/v0.6.0 --prerelease false
+python3 packaging/check_release_version.py --tag v0.6.1 --ref refs/tags/v0.6.1 --prerelease false
 python3 -m unittest discover -s e2e/tests -p test_release_version.py
 ```
 

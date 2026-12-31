@@ -5,7 +5,7 @@ English | [简体中文](README.zh-CN.md)
 The [project tap](https://github.com/zhongkechen/homebrew-tap) publishes verified
 stable releases starting with `v0.6.0` (tracked in #93 and #94). Only a
 **published stable** `vX.Y.Z` release is eligible; alpha, beta and RC builds
-remain available via the direct channels in the [README](../../README.md#installation). The project
+remain available via the direct channels in the [installation guide](../../docs/installation.md). The project
 tap accepts the existing ad-hoc signed app; Developer ID signing and Apple
 notarization (#85) are optional, not prerequisites for either package.
 This is not the official Homebrew cask tap. Do not disable Gatekeeper, remove

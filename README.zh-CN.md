@@ -16,6 +16,8 @@
 
 Rustle Sync 是一个完全开源的点对点（P2P）文件同步工具。它能在多台设备之间同步文件夹，无需中心服务器或云盘账号，还可以通过支持 10 种语言的内置网页界面配置和管理同步。
 
+![Rustle Sync 演示：创建加密共享、复制密钥、在另一台设备粘贴加入并完成同步](docs/assets/demo-zh.gif)
+
 - **轻松创建和加入共享。** 选择目录即可生成共享密钥；在其他设备上粘贴密钥并选择本地目录即可加入，无需单独配对设备。密钥决定只读或读写权限。
 - **临时发文件。** 生成一个会过期的链接，不用为一次传输建立长期共享。
 - **断点续传。** 传输中断后可继续，甚至可从拥有相同文件版本的其他设备续传。
@@ -23,7 +25,36 @@ Rustle Sync 是一个完全开源的点对点（P2P）文件同步工具。它�
 - **跨网络同步。** 在局域网自动发现对端，或自建发现与中继服务，在无法直连时继续传输。
 - **与 Resilio Sync 的部分标准共享互操作。** 通过已知地址直连对端，拉取或发布文件。
 
-### 设计对比
+## 快速开始
+
+首次使用 Rustle Sync？请从[用户手册](docs/user-manual.zh-CN.md)开始，完成安装、首次同步验证及长期部署。
+
+稳定版 `v0.6.1` 支持 Linux（`x86_64` 与 `aarch64`）及 Apple Silicon macOS（`arm64`）。同步重要数据前请先备份；在不同实现之间测试切换时请使用独立状态卷。
+
+### Docker（Linux `amd64` / `arm64`）
+
+```sh
+install -d -m 700 rustle-config &&
+  printf '{"webui":{"login":"admin","password":"%s"}}\n' "$(openssl rand -hex 24)" > rustle-config/rustle-sync.json &&
+  chmod 0644 rustle-config/rustle-sync.json &&
+  docker run -d --name rustle-sync \
+    -p 127.0.0.1:8888:8888 -p 36481:36481/tcp -p 36481:36481/udp \
+    -v rustle-sync-data:/data \
+    --mount "type=bind,src=$PWD/rustle-config/rustle-sync.json,dst=/config/rustle-sync.json,readonly" \
+    ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1
+```
+
+打开 <http://127.0.0.1:8888/gui/>，使用用户名 `admin` 和 `rustle-config/rustle-sync.json` 中生成的密码登录。管理端口应保持绑定在宿主机回环地址，需要同步的目录可挂载到容器 UID 10001 可写的路径。
+
+### macOS 应用（仅支持 M 系列处理器）
+
+```sh
+brew install --cask zhongkechen/tap/rustle-sync
+```
+
+如需 **直接下载 `.dmg`**、**Linux 独立二进制**、**PyPI**、**crates.io**、**macOS 应用详情**，或 **守护进程 / Hub 模式** 说明，请参见[安装与运行模式](docs/installation.zh-CN.md)。
+
+## 设计对比
 
 Rustle Sync、Resilio Sync 和 Syncthing 都可在对端之间同步文件，无需中心云存储。差别主要在于如何加入共享、如何找到对端，以及本机保留哪些文件。
 
@@ -43,183 +74,32 @@ Rustle Sync、Resilio Sync 和 Syncthing 都可在对端之间同步文件，无
 >
 > **Rustle Sync** 是独立项目，与 Resilio Sync 的发行方无关联，也未获其背书。提及该产品仅用于标识对比对象及说明互操作性。本仓库不分发该产品的专有源码、二进制文件或许可证材料。
 
-## 快速开始
+## 更多详细文档
 
-首次使用 Rustle Sync？请从[用户手册](docs/user-manual.zh-CN.md)开始，完成安装、首次同步验证及长期部署。
+### 使用指南
 
-### 安装
-
-从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 选择已发布的版本，并按需选择下文的一种安装方式。各安装渠道应使用相同的发布版本。以下命令以 `v0.6.0` 为例，请替换为实际发布的版本，并仅使用该版本已提供的安装包和镜像。
-
-> 稳定版 `v0.6.0` 支持 Linux（`x86_64` 与 `aarch64`）及 Apple Silicon macOS（`arm64`）。同步重要数据前请先备份；在不同实现之间测试切换时请使用独立状态卷。实验性功能和预发布版不代表稳定版本兼容承诺。
-
-#### Linux 独立二进制（推荐）
-
-从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 下载匹配架构的 `rustle-sync-<版本>-linux-x86_64.tar.gz` 或 `rustle-sync-<版本>-linux-aarch64.tar.gz` 及其 `.sha256` 文件，放在同一目录。无需另装 Rust、OpenSSL 或 SQLite，Web UI 也已内置。支持基线为 glibc 2.35、Linux 内核 5.15 或以上（Ubuntu 22.04+、Debian 12+）；不支持 musl 或 RHEL/Rocky 9 的 glibc 2.34。
-
-```sh
-version=0.6.0
-arch=$(uname -m)  # x86_64 或 aarch64
-archive="rustle-sync-$version-linux-$arch.tar.gz"
-sha256sum -c "$archive.sha256" &&
-  tar -xzf "$archive" &&
-  install -d "$HOME/.local/bin" &&
-  install -m 0755 "${archive%.tar.gz}/rustle-sync" "$HOME/.local/bin/rustle-sync" &&
-  export PATH="$HOME/.local/bin:$PATH" &&
-  rustle-sync --version
-```
-
-请将 `$HOME/.local/bin` 加入 shell 的 `PATH`。随包提供非 root systemd 服务示例，参见[守护进程部署](docs/rustle-sync-daemon.zh-CN.md#linux-独立二进制与-systemd)。
-
-#### macOS 应用（仅支持 M 系列处理器）
-
-如果所选版本提供 Apple Silicon 安装包，从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 下载 `rustle-sync-<版本>-macos-arm64.dmg` 及其 `.sha256` 文件。在下载目录校验后再打开 DMG：
-
-```sh
-shasum -a 256 -c rustle-sync-0.6.0-macos-arm64.dmg.sha256
-```
-
-将 `Rustle Sync.app` 拖入「应用程序」并启动。菜单栏应用的管理端口只绑定回环地址，内置 CLI 位于 `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`。
-
-- **配置与日志：** 状态数据与 `config.json` 位于 `~/Library/Application Support/Rustle Sync`（首次启动且尚无配置时会自动生成带注释的 `config.json` 模板）；日志位于 `~/Library/Logs/Rustle Sync/daemon.log`（超过 5 MiB 自动轮转到 `daemon.log.1`）。如需自定义端口或启用 `webui.force_https`（支持本地自签名 `ssl_certificate`），修改 `config.json` 后从菜单重启守护进程。
-- **快捷控制：** 菜单栏每五秒刷新本机状态，显示暂停、错误、近期文件传输活动（空闲不代表所有文件均已同步）、活跃共享及各共享在线对端数。可选择 **Pause Sync** / **Resume Sync** 暂停或恢复全局同步，通过 **Shares** 子菜单打开本地目录或重扫未暂停的普通共享，并通过 **Status & Diagnostics** 查看未确认告警。如果管理接口启用了认证，原生快捷控制会停用，提示前往 Web UI 登录并管理同步；菜单栏不读取或保存认证凭据。
-- **选择性同步占位符：** 打开 `.rsls` 占位文件会启动或唤起 `Rustle Sync.app`，并在 Web UI 中定位到对应共享视图以便发起下载（打开占位符不会自动下载文件）。
-- **开机自启与异常恢复：** 可通过菜单栏 **Launch at Login** 开关按用户配置 LaunchAgent（`~/Library/LaunchAgents/io.github.zhongkechen.rustle-sync.plist`）。守护进程异常退出时会自动按退避间隔有限重试，系统休眠唤醒后也会重新检查并恢复。
-- **macOS 权限指引：** 如系统拦截对「桌面」「文稿」「下载」、外置磁盘或局域网发现的访问，请在「系统设置 → 隐私与安全性」中为 Rustle Sync 开启「文件和文件夹」（或「完全磁盘访问权限」）与「本地网络」，然后点击 **Restart Daemon**。目录暂时不可访问时，已有文件与同步历史不会被删除。
-
-#### Homebrew（macOS 与 Linux）
-
-[项目 tap](https://github.com/zhongkechen/homebrew-tap) 自 `v0.6.0` 起分发已验证的稳定版。
-预发布请继续使用上下文中的直接下载或软件包安装方式。
-
-```sh
-# Apple Silicon macOS 应用（可选）
-brew install --cask zhongkechen/tap/rustle-sync
-
-# Apple Silicon macOS 或 Linux 独立 Rust CLI（可选）
-brew install --formula zhongkechen/tap/rustle-sync-cli
-rustle-sync --version
-rustle-sync cli --help
-brew services start zhongkechen/tap/rustle-sync-cli  # 仅在需要后台守护进程时执行
-brew services list
-brew services stop zhongkechen/tap/rustle-sync-cli
-```
-
-项目 cask 可分发未经 Apple 公证的 ad-hoc 签名应用。若 macOS 阻止首次启动，
-请核对官方发布来源和 SHA-256，仅在确认可信后通过「隐私与安全性」中的「仍要打开」
-单独授权应用。不要全局关闭 Gatekeeper。参见
-[Apple 官方说明](https://support.apple.com/zh-cn/102445)。
-
-Formula 安装 `rustle-sync`，菜单栏应用继续使用其内置 CLI。若已有
-Python CLI，使用 `command -v rustle-sync` 检查 PATH，或显式调用
-`$(brew --prefix)/bin/rustle-sync`。独立服务的状态目录为
-`$(brew --prefix)/var/rustle-sync-cli`，配置文件为
-`$(brew --prefix)/etc/rustle-sync-cli/config.json`，日志位于
-`$(brew --prefix)/var/log/rustle-sync-cli.log`。默认管理地址为
-[127.0.0.1:8889](http://127.0.0.1:8889/gui/)，同步监听端口为 36482，与应用
-默认端口 8888/36481 分开。管理地址应保持为回环地址；按需修改服务配置并重启。
-如同时运行两个守护进程，应使用不同状态目录及监听端口，不得同时使用同一共享
-或状态卷。
-
-使用 `brew upgrade --cask zhongkechen/tap/rustle-sync` 或
-`brew upgrade --formula zhongkechen/tap/rustle-sync-cli` 升级。升级独立服务前
-先停止它，升级后按需启动。永久卸载应用前退出应用并关闭登录时启动，
-执行 `brew uninstall --cask zhongkechen/tap/rustle-sync`。独立 CLI 须先停止
-服务，再执行 `brew uninstall --formula zhongkechen/tap/rustle-sync-cli`。
-正常卸载不会主动删除配置、设备状态或同步文件；升级前应备份状态，
-无需为卸载而删除状态卷。
-
-发布门控及剩余验收参见[维护者指南](packaging/homebrew/README.zh-CN.md)。
-
-#### Python 包（PyPI）
-
-在 Linux 或 macOS 上使用 Python 3.13 或更新版本及支持 PSK 的 OpenSSL 构建，在虚拟环境中安装已发布的包：
-
-```sh
-python3 -c 'import ssl; assert ssl.HAS_PSK'
-python3 -m venv .rustle-venv
-. .rustle-venv/bin/activate
-python3 -m pip install 'rustle-sync==0.6.0'
-rustle-sync --version
-```
-
-可用版本参见 [PyPI 项目](https://pypi.org/project/rustle-sync/)（预发布版使用 PEP 440 版本号，例如 `0.5.0a2`）。
-
-#### Rust 包（crates.io）
-
-如需自行编译发布版 crate，请使用稳定版 Rust、C 工具链、pkg-config 和 OpenSSL 开发头文件及库，从 [crates.io](https://crates.io/crates/rustle-sync) 安装：
-
-```sh
-cargo install --locked --version '=0.6.0' rustle-sync
-rustle-sync --version
-```
-
-容器部署参见下方[容器镜像](#容器镜像)。如需从开发分支源码构建，而非安装已发布版本，参见[本地开发与测试](docs/development.zh-CN.md#开发入口)。
-
-### 守护进程模式
-
-启动常驻同步节点，然后打开 [Web 管理界面](http://127.0.0.1:8888/gui/)：
-
-```sh
-rustle-sync serve --storage ./.rustle-sync --listen 0.0.0.0:36481 --http 127.0.0.1:8888
-```
-
-也可通过 `rustle-sync serve --config /path/to/config.json` 加载 JSON 配置。
-
-### Hub 模式
-
-如需自托管对端发现与中继，可单独启动 Hub，提供 Tracker、Relay、`/sync.conf` 和可选的 DHT 引导：
-
-```sh
-rustle-sync hub --tracker 0.0.0.0:3000 --relay 0.0.0.0:3001 --conf 127.0.0.1:8080 --dht 0.0.0.0:6881
-```
-
-### 容器镜像
-
-使用 GitHub Container Registry 中带发布版本标签的 Linux AMD64/ARM64 镜像：
-`ghcr.io/zhongkechen/rustle-sync-rust:v0.6.0`（推荐）或
-`ghcr.io/zhongkechen/rustle-sync-python:v0.6.0`。将示例标签替换为实际选择的
-[GitHub Release](https://github.com/zhongkechen/rustle-sync/releases) 标签。Docker 会自动选用对应架构。若镜像是私有的，请先登录 GHCR。
-
-先设置管理界面的登录凭据。配置文件须能被容器内的 UID 10001 读取，
-同时将宿主机上的配置目录设为私有。下面的命令会生成随机密码；打开 Web 界面时使用用户名 `admin` 和配置文件中的密码。
-
-```sh
-install -d -m 700 rustle-config
-password=$(openssl rand -hex 24)
-printf '{"webui":{"login":"admin","password":"%s"}}\n' "$password" > rustle-config/rustle-sync.json
-chmod 0644 rustle-config/rustle-sync.json
-```
-
-```sh
-docker run -d --name rustle-sync \
-  -p 127.0.0.1:8888:8888 -p 36481:36481/tcp -p 36481:36481/udp \
-  -v rustle-sync-data:/data \
-  --mount "type=bind,src=$PWD/rustle-config/rustle-sync.json,dst=/config/rustle-sync.json,readonly" \
-  ghcr.io/zhongkechen/rustle-sync-rust:v0.6.0
-```
-
-打开 <http://127.0.0.1:8888/gui/>。管理端口应保持绑定在宿主机的回环地址。
-部署的两个版本通过[双向切换验证](docs/development.zh-CN.md#验证本地存储)前，请各自使用独立的数据卷。
-同一数据卷一次只能由一个守护进程使用。需要同步的目录可另行挂载，
-并给容器的 UID 10001 写权限。两个镜像都可以传入 `hub`、`cli` 等子命令。
-
-### 更多详细文档
-
-- [命令行用法](python/docs/cli.zh-CN.md)：Rust 与 Python 共用的 `cli`、`decrypt` 和 `migrate` 命令（列举、拉取、续传、发布、删除、F 副本离线恢复与状态迁移）。
-- [Python API](python/docs/python-api.zh-CN.md)：在 Python 程序中使用 Rustle Sync。
+- [用户手册](docs/user-manual.zh-CN.md)：从安装到首次同步验证及长期部署的完整指引。
+- [安装与运行模式](docs/installation.zh-CN.md)：Linux 独立二进制、macOS 应用详情、Homebrew、PyPI、crates.io、守护进程模式与 Hub 模式。
 - [守护进程部署](docs/rustle-sync-daemon.zh-CN.md)：启动节点、配置监听地址、状态目录和管理认证。
 - [守护进程日常使用](docs/rustle-sync-usage.zh-CN.md)：创建和加入共享、选择性下载、恢复文件和双节点验证。
-- [高级共享](docs/rustle-sync-usage.zh-CN.md#高级共享)介绍邀请、审批和逐成员授权。
+- [高级共享](docs/rustle-sync-usage.zh-CN.md#高级共享)：邀请、审批和逐成员授权。
 - [Hub 指南](docs/rustle-sync-hub.zh-CN.md)：自建 Tracker、中继、DHT 引导和分享链接落地页。
-- [本地开发与测试](docs/development.zh-CN.md)介绍开发环境、端到端测试和存储验证。
-- [ADR 0001](docs/adr/0001-local-storage-format.zh-CN.md) 描述 Python 与 Rust 共用的本地存储格式 v1 草案。本地加密和密钥保护尚在规划中，当前数据卷和备份可能包含可直接读取的密钥。
-- [ADR 0004](docs/adr/0004-snapshot-replay-and-rollback-protection.zh-CN.md) 提议用签名快照的父节点和持久化检查点防止旧版本及删除记录被重放。
-- [ADR 0005](docs/adr/0005-post-quantum-advanced-sharing.zh-CN.md) 提议为高级共享引入后量子保护、独立的设备签名和可撤销授权，并提供从现有高级共享显式迁移的流程。
-- [ADR 0006](docs/adr/0006-web-ui-form-login.zh-CN.md) 提议为 Web UI 默认提供登录表单，保留可选的 HTTP Basic Auth 弹窗和现有管理 API 客户端的认证方式。
-- [ADR 0007](docs/adr/0007-dht-peer-discovery.zh-CN.md) 说明如何启用 DHT 发现、哪些信息会对外可见，以及如何排除其他发现途径来验证 DHT。
-- [ADR 0008](docs/adr/0008-quic-direct-transport.zh-CN.md) 提议增加可选的 QUIC 对端直连传输。
-- [贡献指南](CONTRIBUTING.zh-CN.md)介绍 Rust 与 Python 的一致性要求、数据保护和验证方法。
+- [命令行用法](python/docs/cli.zh-CN.md)：Rust 与 Python 共用的 `cli`、`decrypt` 和 `migrate` 命令（列举、拉取、续传、发布、删除、F 副本离线恢复与状态迁移）。
+- [Python API](python/docs/python-api.zh-CN.md)：在 Python 程序中使用 Rustle Sync。
+
+### 开发与贡献
+
+- [本地开发与测试](docs/development.zh-CN.md)：开发环境、端到端测试和存储验证。
+- [贡献指南](CONTRIBUTING.zh-CN.md)：Rust 与 Python 的一致性要求、数据保护和验证方法。
+
+### 架构决策记录（ADR）
+
+- [ADR 0001](docs/adr/0001-local-storage-format.zh-CN.md)：Python 与 Rust 共用的本地存储格式 v1 草案。本地加密和密钥保护尚在规划中，当前数据卷和备份可能包含可直接读取的密钥。
+- [ADR 0004](docs/adr/0004-snapshot-replay-and-rollback-protection.zh-CN.md)：提议用签名快照的父节点和持久化检查点防止旧版本及删除记录被重放。
+- [ADR 0005](docs/adr/0005-post-quantum-advanced-sharing.zh-CN.md)：提议为高级共享引入后量子保护、独立的设备签名和可撤销授权，并提供从现有高级共享显式迁移的流程。
+- [ADR 0006](docs/adr/0006-web-ui-form-login.zh-CN.md)：提议为 Web UI 默认提供登录表单，保留可选的 HTTP Basic Auth 弹窗和现有管理 API 客户端的认证方式。
+- [ADR 0007](docs/adr/0007-dht-peer-discovery.zh-CN.md)：说明如何启用 DHT 发现、哪些信息会对外可见，以及如何排除其他发现途径来验证 DHT。
+- [ADR 0008](docs/adr/0008-quic-direct-transport.zh-CN.md)：提议增加可选的 QUIC 对端直连传输。
 
 ## 许可证
 

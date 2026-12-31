@@ -5,7 +5,7 @@
 [项目 tap](https://github.com/zhongkechen/homebrew-tap) 自 `v0.6.0` 起分发已验证的稳定版
 （相关验收跟踪见 #93、#94）。仅接受已发布的 **稳定版** `vX.Y.Z`。
 Alpha、Beta、RC 仍使用
-[README 中的直接安装渠道](../../README.zh-CN.md#安装)。项目 tap 接受现有的 ad-hoc 签名应用，
+[安装指南中的直接安装渠道](../../docs/installation.zh-CN.md)。项目 tap 接受现有的 ad-hoc 签名应用，
 Developer ID 签名及 Apple 公证（#85）为可选项，不是两个软件包的发布前提。
 本 tap 不是 Homebrew 官方 cask 仓库。不得关闭 Gatekeeper、自动移除隔离属性
 或使用未校验的 DMG。ad-hoc 签名只提供完整性校验，不能证明开发者身份。
