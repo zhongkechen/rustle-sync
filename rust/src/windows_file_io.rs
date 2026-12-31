@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Read-only bounded piece source for an already trusted Windows parent.
+//! The future caller must validate parent/root identity, authorization and
+//! signed hashes separately. Not a live daemon path traversal API.
+
+use crate::windows_identity::{observe_file, Observation};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::path::Path;
+
+const MAX_PIECE: usize = 2 * 1024 * 1024;
+
+fn busy(error: io::Error) -> io::Error {
+    if matches!(error.raw_os_error(), Some(32 | 33)) {
+        io::Error::new(io::ErrorKind::WouldBlock, "Windows source file is busy")
+    } else {
+        error
+    }
+}
+
+pub(crate) struct WindowsFileSource {
+    file: File,
+    observation: Observation,
+}
+
+impl WindowsFileSource {
+    /// Read-only and existing, deny write/delete sharing, never follow the
+    /// final reparse point. observe_file rejects nonregular disk handles.
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .custom_flags(0x00200000) // FILE_FLAG_OPEN_REPARSE_POINT
+            .open(path)
+            .map_err(busy)?;
+        let observation = observe_file(&file).map_err(busy)?;
+        Ok(Self { file, observation })
+    }
+
+    /// An observation only: verify the registered signed version separately.
+    pub(crate) fn observation(&self) -> Observation {
+        self.observation
+    }
+
+    /// Exact bytes at an explicit offset; no unbounded allocation. The
+    /// exclusive mutable borrow protects the private handle's file position
+    /// even on filesystems where Windows seek_read updates it.
+    pub(crate) fn read_exact_at(&mut self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        let size = u64::try_from(self.observation.size)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid source size"))?;
+        let end = offset.checked_add(length as u64);
+        if length == 0 || length > MAX_PIECE || end.is_none_or(|end| end > size) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid piece range",
+            ));
+        }
+        if observe_file(&self.file).map_err(busy)? != self.observation {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Windows source changed before reading",
+            ));
+        }
+        let mut bytes = vec![0; length];
+        let mut read = 0;
+        while read < length {
+            match self
+                .file
+                .seek_read(&mut bytes[read..], offset + read as u64)
+            {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "incomplete Windows source piece",
+                    ))
+                }
+                Ok(amount) => read += amount,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(busy(error)),
+            }
+        }
+        if observe_file(&self.file).map_err(busy)? != self.observation {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Windows source changed during reading",
+            ));
+        }
+        Ok(bytes)
+    }
+}
