@@ -7,7 +7,6 @@ from hashlib import sha1
 import json
 import os
 from pathlib import Path
-import sqlite3
 from tempfile import TemporaryDirectory
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -19,24 +18,7 @@ from .protocol import MAX_RECORD, StandardKey
 from .portable_recovery import is_portable, PortableReplica
 from .tree import is_sync_path
 from .streams import MAX_XATTR, write_xattr
-
-
-def _read_database(path):
-    # An immutable connection neither writes SQLite sidecars nor reads a live WAL.
-    # Do not silently export stale state from a database that needs recovery.
-    if not path.is_file():
-        raise ValueError(f"Database does not exist: {path}")
-    for suffix in ("-wal", "-journal"):
-        sidecar = path.with_name(path.name + suffix)
-        if sidecar.exists() and sidecar.stat().st_size:
-            raise ValueError("Database has pending SQLite state; stop the client cleanly and use a fresh snapshot")
-    db = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
-    try:
-        db.execute("PRAGMA trusted_schema=OFF")
-    except BaseException:
-        db.close()
-        raise
-    return db
+from .snapshot import _read_database
 
 
 def _has_table(db, name):

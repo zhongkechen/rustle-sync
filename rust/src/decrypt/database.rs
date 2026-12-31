@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::{self, Read};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 use ed25519_dalek::VerifyingKey;
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::bencode::{bytes, decode, dict, int, Value, MAX_RECORD};
 use crate::crypto::{
@@ -51,40 +50,11 @@ pub(super) fn read(
 }
 
 pub(crate) fn ensure_stopped(path: &Path) -> Result<()> {
-    ensure!(path.is_file(), "replica database does not exist");
-    for suffix in ["-wal", "-journal"] {
-        let mut sidecar = path.as_os_str().to_owned();
-        sidecar.push(suffix);
-        match fs::metadata(sidecar) {
-            Ok(status) => ensure!(
-                status.len() == 0,
-                "database has pending SQLite state; use a clean stopped snapshot"
-            ),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
+    Ok(super::snapshot::ensure_stopped(path)?)
 }
 
 pub(crate) fn open(path: &Path) -> Result<Connection> {
-    ensure_stopped(path)?;
-    let mut uri = String::from("file:");
-    for &byte in path.as_os_str().as_bytes() {
-        if byte.is_ascii_alphanumeric() || b"/._-".contains(&byte) {
-            uri.push(char::from(byte));
-        } else {
-            use std::fmt::Write;
-            write!(uri, "%{byte:02X}")?;
-        }
-    }
-    uri.push_str("?mode=ro&immutable=1");
-    let db = Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
-    Ok(db)
+    super::snapshot::open(path)
 }
 
 pub(crate) fn has_table(db: &Connection, name: &str) -> Result<bool> {

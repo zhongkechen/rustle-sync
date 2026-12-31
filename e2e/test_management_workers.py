@@ -13,6 +13,7 @@ import time
 from client_adapters import LOOPBACK
 from fixtures import DaemonTestCase
 from http_helpers import raw_request
+from process_control import request_graceful_stop
 from profiles import requires_version
 
 
@@ -78,7 +79,7 @@ class ManagementWorkerTests(DaemonTestCase):
         with ThreadPoolExecutor(max_workers=4) as pool:
             statuses = list(pool.map(lambda _: read_status(), range(6)))
         self.assertEqual(statuses, [200] * 6)
-        node.process.terminate()
+        request_graceful_stop(node.process)
         self.assertEqual(node.process.wait(timeout=8), 0)
 
     @requires_version("v2", feature="management")
@@ -94,7 +95,7 @@ class ManagementWorkerTests(DaemonTestCase):
                 b"Content-Length: 100\r\n\r\n"
             )
             self.assertEqual(self.status(node), 200)
-            node.process.terminate()
+            request_graceful_stop(node.process)
             self.assertEqual(node.process.wait(timeout=8), 0)
         finally:
             idle.close()
@@ -121,7 +122,7 @@ class ManagementWorkerTests(DaemonTestCase):
         stalled = socket.create_connection((LOOPBACK, node.http_port), timeout=2)
         try:
             self.assertEqual(self.status(node, tls=certificate, key=key), 200)
-            node.process.terminate()
+            request_graceful_stop(node.process)
             self.assertEqual(node.process.wait(timeout=8), 0)
         finally:
             stalled.close()
