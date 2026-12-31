@@ -61,7 +61,7 @@ jobs:
           rustup run stable-x86_64-pc-windows-msvc rustc --version --verbose
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:RUSTLE_TEST_PYTHON = (Get-Command python).Source
-          rustup run stable-x86_64-pc-windows-msvc cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --target x86_64-pc-windows-msvc
+          rustup run stable-x86_64-pc-windows-msvc cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --target x86_64-pc-windows-msvc -- --nocapture
           exit $LASTEXITCODE
 
   native-python-bindings:

@@ -229,6 +229,23 @@ impl Endpoint {
         Ok(self.socket.try_clone()?)
     }
 
+    /// The native test harness owns the receiver and must bound its idle
+    /// wait on the actual socket used by recv_from, not a duplicated handle.
+    #[cfg(test)]
+    pub(crate) fn run_until_idle(
+        self: Arc<Self>,
+        incoming: Option<Handler>,
+        timeout: Duration,
+    ) -> Result<()> {
+        self.socket.set_read_timeout(Some(timeout))?;
+        self.run(incoming, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_test_links(&self) -> usize {
+        self.links.lock().unwrap().len()
+    }
+
     pub(crate) fn punch(&self, address: SocketAddr) {
         let target = wire_target(self.local, address);
         let _ = self.socket.send_to(&[0], target);

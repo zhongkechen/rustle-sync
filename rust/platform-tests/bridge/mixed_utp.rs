@@ -74,8 +74,25 @@ fn exchange(mut stream: BridgeStream, initiator: bool) {
 struct Python(Child);
 impl Drop for Python {
     fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_some() {
+            return;
+        }
         let _ = self.0.kill();
-        let _ = self.0.wait();
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match self.0.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                result => {
+                    // Do not block indefinitely (or double-panic during an
+                    // assertion failure) waiting for a killed child.
+                    eprintln!("Python peer cleanup did not finish: {result:?}");
+                    break;
+                }
+            }
+        }
     }
 }
 impl Python {
@@ -137,19 +154,22 @@ fn run(
 ) -> thread::JoinHandle<anyhow::Result<()>> {
     // This harness owns the only receive loop. A bounded idle read timeout
     // stops it without leaving background listener threads behind.
-    endpoint
-        .socket()
-        .unwrap()
-        .set_read_timeout(Some(TIMEOUT))
-        .unwrap();
     let endpoint = Arc::clone(endpoint);
-    thread::spawn(move || endpoint.run(incoming, None))
+    thread::spawn(move || endpoint.run_until_idle(incoming, TIMEOUT))
 }
 
 fn finish(endpoint: Arc<utp::Endpoint>, worker: thread::JoinHandle<anyhow::Result<()>>) {
     let port = endpoint.port();
     // Allow the worker's bounded idle timeout to close naturally; verify
     // shutdown error is the configured bounded timeout, not silent success.
+    let deadline = Instant::now() + TIMEOUT + TIMEOUT;
+    while !worker.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "Rust endpoint did not finish its bounded idle receive"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
     let error = worker.join().unwrap().unwrap_err();
     assert!(
         error
@@ -161,6 +181,7 @@ fn finish(endpoint: Arc<utp::Endpoint>, worker: thread::JoinHandle<anyhow::Resul
         "{error}"
     );
     assert_eq!(port, endpoint.port());
+    assert_eq!(endpoint.active_test_links(), 0, "Rust links not closed");
 }
 
 #[test]
@@ -174,14 +195,18 @@ fn python_to_rust_native_utp_both_families() {
         })),
     );
     let (peer, peer_port) = Python::start("connect", endpoint.port());
+    eprintln!("Python initiator ready");
     for host in FAMILY {
+        eprintln!("Python initiator: receiving {host}");
         let (stream, addr) = rx
             .recv_timeout(TIMEOUT)
             .expect("uTP incoming session missing");
         assert_eq!(addr, SocketAddr::new(host, peer_port));
         exchange(stream, false);
+        eprintln!("Python initiator: {host} bidirectional payload and FIN verified");
     }
     peer.wait();
+    eprintln!("Python initiator exited; waiting for Rust idle receiver");
     finish(endpoint, worker);
 }
 
@@ -190,10 +215,14 @@ fn rust_to_python_native_utp_both_families() {
     let (_tcp, endpoint) = bound();
     let worker = run(&endpoint, None);
     let (peer, peer_port) = Python::start("listen", endpoint.port());
+    eprintln!("Python responder ready");
     for host in FAMILY {
+        eprintln!("Rust initiator: connecting {host}");
         let stream = endpoint.connect(SocketAddr::new(host, peer_port)).unwrap();
         exchange(stream, true);
+        eprintln!("Rust initiator: {host} bidirectional payload and FIN verified");
     }
     peer.wait();
+    eprintln!("Python responder exited; waiting for Rust idle receiver");
     finish(endpoint, worker);
 }
