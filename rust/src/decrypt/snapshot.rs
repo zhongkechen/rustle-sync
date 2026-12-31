@@ -85,7 +85,26 @@ fn lexical_windows_path(path: &Path) -> io::Result<String> {
 }
 
 #[cfg(windows)]
+fn check_local_drive(path: &Path) -> io::Result<()> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    let normalized = lexical_windows_path(path)?;
+    let drive = [normalized.as_bytes()[0] as u16, 58, 92, 0];
+    // SAFETY: NUL-terminated absolute drive root is valid for the call.
+    let kind = unsafe { GetDriveTypeW(drive.as_ptr()) };
+    if kind != 2 && kind != 3 {
+        return Err(invalid(
+            "expected a local Windows drive, not a network or unknown drive",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn check_windows_components(path: &Path) -> io::Result<()> {
+    check_local_drive(path)?;
     use std::os::windows::fs::MetadataExt;
     // Reparse-point paths (including junctions) can redirect the database or
     // sidecars outside the stopped snapshot. This check is not a race-proof
@@ -106,6 +125,208 @@ fn file_uri(path: &Path) -> io::Result<String> {
     let mut uri = format!("file:///{}:", &normalized[..1]);
     encode_bytes(&mut uri, normalized[2..].as_bytes());
     Ok(uri)
+}
+
+/// Read-only Windows offline-tool preflight. The caller must supply all
+/// discovered source directories and database paths (including any companion
+/// index) before creating staging or output. This is not a concurrent lock:
+/// operate only on quiescent stopped snapshots and trusted local paths.
+#[cfg(windows)]
+pub(crate) fn windows_preflight(
+    output: &Path,
+    roots: &[&Path],
+    databases: &[&Path],
+    maps: &[&str],
+) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    struct Identity {
+        volume: u64,
+        file: [u8; 16],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Tag {
+        attributes: u32,
+        tag: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileType(handle: *mut c_void) -> u32;
+        fn GetFileInformationByHandleEx(
+            handle: *mut c_void,
+            kind: i32,
+            out: *mut c_void,
+            size: u32,
+        ) -> i32;
+        fn CompareStringOrdinal(
+            left: *const u16,
+            left_len: i32,
+            right: *const u16,
+            right_len: i32,
+            ignore_case: i32,
+        ) -> i32;
+    }
+
+    fn identity(path: &Path, directory: bool) -> io::Result<Identity> {
+        use std::os::windows::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_attributes() & 0x005c1400 != 0
+            || if directory {
+                !meta.is_dir()
+            } else {
+                !meta.is_file()
+            }
+        {
+            return Err(invalid("unsupported snapshot path type or reparse point"));
+        }
+        let handle = fs::OpenOptions::new()
+            .access_mode(0x80) // FILE_READ_ATTRIBUTES
+            .share_mode(7)
+            .custom_flags(0x02300000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT | OPEN_NO_RECALL
+            .open(path)?;
+        // Verify the opened object's type and policy too, not just the pathname.
+        let observed = handle.metadata()?;
+        if observed.file_attributes() & 0x005c1400 != 0
+            || if directory {
+                !observed.is_dir()
+            } else {
+                !observed.is_file()
+            }
+        {
+            return Err(invalid("unsupported snapshot handle type or reparse point"));
+        }
+        let mut tag = Tag::default();
+        // SAFETY: the file owns the native handle while this matching output
+        // buffer receives FileAttributeTagInfo.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.as_raw_handle(),
+                9,
+                (&mut tag as *mut Tag).cast(),
+                std::mem::size_of::<Tag>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if tag.attributes & 0x005c1400 != 0
+            || tag.tag != 0
+            || (tag.attributes & 0x10 != 0) != directory
+            || unsafe { GetFileType(handle.as_raw_handle()) } != 1
+        {
+            return Err(invalid("unsupported snapshot handle type or reparse point"));
+        }
+        let mut id = Identity::default();
+        // SAFETY: query FileIdInfo into a matching repr(C) buffer while
+        // the owned native handle is open.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.as_raw_handle(),
+                18,
+                (&mut id as *mut Identity).cast(),
+                std::mem::size_of::<Identity>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if id.volume == 0 || id.file == [0; 16] {
+            return Err(invalid("unknown snapshot path identity"));
+        }
+        Ok(id)
+    }
+
+    // Identity of terminal entry followed by every ancestor directory.
+    // A drive alias (e.g. SUBST), case variation or long/short spelling
+    // resolving to an identical native object cannot evade overlap detection.
+    fn chain(
+        path: &Path,
+        directory: bool,
+        absent: bool,
+    ) -> io::Result<(Option<Identity>, Vec<Identity>)> {
+        check_local_drive(path)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| invalid("missing snapshot path parent"))?;
+        let parents: Vec<_> = parent.ancestors().filter(|p| p.has_root()).collect();
+        let ancestors = parents
+            .into_iter()
+            .rev()
+            .map(|p| identity(p, true))
+            .collect::<io::Result<Vec<_>>>()?;
+        let terminal = match identity(path, directory) {
+            Ok(id) => Some(id),
+            Err(error) if absent && error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        Ok((terminal, ancestors))
+    }
+
+    type Chain = (Option<Identity>, Vec<Identity>);
+    fn overlaps(a: &Chain, b: &Chain) -> bool {
+        a.0.is_some_and(|id| b.0 == Some(id) || b.1.contains(&id))
+            || b.0.is_some_and(|id| a.1.contains(&id))
+    }
+
+    fn same_spelling(left: &str, right: &str) -> io::Result<bool> {
+        let left: Vec<u16> = left.encode_utf16().collect();
+        let right: Vec<u16> = right.encode_utf16().collect();
+        let left_len = i32::try_from(left.len()).map_err(|_| invalid("snapshot path too long"))?;
+        let right_len =
+            i32::try_from(right.len()).map_err(|_| invalid("snapshot path too long"))?;
+        // SAFETY: both buffers and checked lengths remain valid for the call.
+        let result =
+            unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) };
+        if result == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(result == 2)
+        }
+    }
+
+    let dest = chain(output, true, true)?;
+    if dest.0.is_some() && fs::read_dir(output)?.next().is_some() {
+        return Err(invalid("output directory must be new or empty"));
+    }
+    for root in roots {
+        if overlaps(&dest, &chain(root, true, false)?) {
+            return Err(invalid("source and output paths overlap"));
+        }
+    }
+    let mut db_ids = Vec::new();
+    for path in databases {
+        let db = chain(path, false, false)?;
+        if overlaps(&dest, &db) || db_ids.contains(&db.0) {
+            return Err(invalid("source database and output overlap or alias"));
+        }
+        ensure_stopped(path)?;
+        db_ids.push(db.0);
+    }
+    let mut old_paths: Vec<String> = Vec::new();
+    let mut new_roots: Vec<Chain> = Vec::new();
+    for mapping in maps {
+        let (old, new) = mapping
+            .split_once('=')
+            .ok_or_else(|| invalid("invalid --map OLD=NEW"))?;
+        let old = lexical_windows_path(Path::new(old))?;
+        for prior in &old_paths {
+            if same_spelling(prior, &old)? {
+                return Err(invalid("duplicate --map OLD path"));
+            }
+        }
+        let target = chain(Path::new(new), true, false)?;
+        if overlaps(&dest, &target) || new_roots.iter().any(|prior| overlaps(prior, &target)) {
+            return Err(invalid("mapped roots overlap or alias"));
+        }
+        old_paths.push(old);
+        new_roots.push(target);
+    }
+    Ok(())
 }
 
 pub(crate) fn ensure_stopped(path: &Path) -> io::Result<()> {
@@ -210,6 +431,79 @@ mod tests {
         }
         assert_eq!(fs::read(&main).unwrap(), before[0]);
         fs::rename(&root, temporary.path().join("moved")).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_preflight_refuses_aliases_maps_and_pending_companion() {
+        let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let source = temp.path().join("source # % 雪");
+        let mapped = temp.path().join("mapped");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&mapped).unwrap();
+        let main = source.join("share # %.db");
+        let companion = main.with_extension("files.db");
+        for p in [&main, &companion] {
+            let db = Connection::open(p).unwrap();
+            db.execute_batch("CREATE TABLE sample(n); INSERT INTO sample VALUES (7);")
+                .unwrap();
+        }
+        let before = [fs::read(&main).unwrap(), fs::read(&companion).unwrap()];
+        let output = temp.path().join("output");
+        let map = format!(r"C:\old share={}", mapped.display());
+        let plan = |out: &Path, dbs: &[&Path], maps: &[&str]| {
+            windows_preflight(out, &[&source], dbs, maps)
+        };
+        plan(&output, &[&main, &companion], &[&map]).unwrap();
+        for p in [&main, &companion] {
+            assert_eq!(
+                open(p)
+                    .unwrap()
+                    .query_row("SELECT n FROM sample", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                7
+            );
+        }
+        let case_alias = temp.path().join("SOURCE # % 雪").join("new");
+        assert!(plan(&case_alias, &[&main, &companion], &[])
+            .unwrap_err()
+            .to_string()
+            .contains("overlap"));
+        assert!(plan(&source.join("new"), &[&main], &[]).is_err());
+        let dupe = format!(r"c:/OLD SHARE={}", source.display());
+        assert!(plan(&output, &[&main], &[&map, &dupe])
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate"));
+        let unsafe_map = format!(r"C:\new old={}", output.display());
+        assert!(plan(&output, &[&main], &[&unsafe_map]).is_err());
+        let alias = source.join("hardlink.db");
+        fs::hard_link(&main, &alias).unwrap();
+        assert!(plan(&output, &[&main, &alias], &[])
+            .unwrap_err()
+            .to_string()
+            .contains("alias"));
+        fs::remove_file(&alias).unwrap();
+        let pending = companion.with_file_name(format!(
+            "{}-wal",
+            companion.file_name().unwrap().to_str().unwrap()
+        ));
+        fs::write(&pending, b"pending").unwrap();
+        assert!(plan(&output, &[&main, &companion], &[]).is_err());
+        assert_eq!(fs::read(&pending).unwrap(), b"pending");
+        assert_eq!(fs::read(&main).unwrap(), before[0]);
+        assert_eq!(fs::read(&companion).unwrap(), before[1]);
+        assert!(!output.exists());
+        assert!(!case_alias.exists());
+        let existing = temp.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        fs::write(existing.join("keep"), b"keep destination").unwrap();
+        assert!(plan(&existing, &[&main, &companion], &[]).is_err());
+        assert_eq!(
+            fs::read(existing.join("keep")).unwrap(),
+            b"keep destination"
+        );
+        fs::rename(&source, temp.path().join("moved")).unwrap();
     }
 
     #[cfg(windows)]
