@@ -182,6 +182,21 @@ python -m unittest discover -s python/tests -p test_socket_wait.py -v
 共享 TCP、uTP、Tracker 和强制 Relay 测试（包含实际传输路径验证、停滞对端下的
 停止与资源清理）。Docker 子进程管道和监听端口绑定/公布策略由其他问题跟踪。
 
+### Direct CLI Docker 进程桥接基础
+
+Rust Direct CLI 的 `--docker-network` 中继通过同一私有字节流抽象连接 Docker
+子进程的标准输入输出。Python 也使用套接字对转发子进程管道，不再把管道句柄
+传给 Windows 上仅接受套接字的 `select()`。两者均保留内部网络检查、
+`ubuntu:24.04` 和 `--pull=never` 策略；普通 Direct CLI 命令无需 Docker。
+关闭桥接会关闭套接字、必要时终止并回收直接子进程，且限定转发线程的清理等待时间。
+Docker 引擎的容器清理以及外部后代进程继承的句柄属于独立生命周期问题。
+
+Windows 原生桥接工作流还会使用真实子进程验证两种实现的生产模块：
+超过 1 MiB 的二进制回显、标准输入半关闭、提前退出、输出未读时取消以及可执行文件缺失。
+Linux CLI 命令替身用例通过真实对端验证签名清单与二进制传输，但不代表真实 Docker 网络。
+完整 Windows 已安装客户端验收需要 Windows Docker CLI、Linux 容器引擎、本地中继镜像、
+内部桥接网络及隔离对端（参见 #234/#537）。子进程夹具和命令替身均不能证明 Windows 同步支持。
+
 ### 同根选择性同步对账
 
 普通 A/B 会话分别记录两个方向的可用性：响应的 `prev_hash` 是该签名根下

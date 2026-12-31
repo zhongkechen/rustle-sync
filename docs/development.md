@@ -228,6 +228,27 @@ forced Relay tests, including verified actual transport, stalled peer
 shutdown and resource cleanup. The protected Docker child-pipe path and
 listener binding/advertised port policy are separate issues.
 
+### Direct CLI Docker process bridge foundation
+
+The Rust direct CLI's `--docker-network` relay now connects its Docker child
+stdio through the same private byte-stream abstraction. Python also forwards
+child pipes through a socket pair, rather than passing pipe handles to
+`select()` (which only accepts sockets on Windows). Both retain internal
+network inspection, `ubuntu:24.04`, and `--pull=never`; regular direct CLI
+commands do not require Docker. Closing the bridge shuts down the socket,
+terminates/reaps the direct child if necessary, and bounds forwarding-worker
+cleanup. Docker-engine container removal and inherited handles of external
+descendants are separate lifecycle concerns.
+
+The native Windows bridge workflow also runs a real child-process fixture
+for both production modules: binary echo over 1 MiB, stdin half-close,
+early exit, cancellation with pending output, and missing executable. The Linux
+CLI command-shim case validates signed listing and binary transfer against a
+real peer, not an actual Docker network. Full installed Windows CLI acceptance
+requires a Windows Docker CLI with a Linux container engine, locally available
+relay image, internal bridge and an isolated peer (see #234/#537). Neither
+the child fixture nor shim establishes Windows synchronization support.
+
 ### Same-root selective reconciliation
 
 For ordinary A/B sessions, the two directions of availability are independent:
