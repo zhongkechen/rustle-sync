@@ -167,7 +167,6 @@ class ListenerBindingTests(unittest.TestCase):
 
 # Real IP Helper inventory, tested without requiring the full native daemon.
 from ipaddress import ip_address
-import sys
 
 adapter_spec = importlib.util.spec_from_file_location(
     "windows_adapters", Path(__file__).resolve().parents[1] / "rustle_sync" / "windows_adapters.py",
@@ -197,21 +196,21 @@ class AdapterInventoryTests(unittest.TestCase):
         self.assertEqual(adapters.gateway([], [], explicit=ip_address("198.51.100.1")),
                          ip_address("198.51.100.1"))
 
-    @unittest.skipUnless(sys.platform == "win32", "native Windows IP Helper inventory")
-    def test_native_inventory_contains_bindable_loopback(self):
-        addresses = adapters.addresses()
-        for host, family in [("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6)]:
-            with self.subTest(host=host):
-                address = adapters.select(addresses, host, family == socket.AF_INET6)
-                self.assertIsNotNone(address)
-                self.assertTrue(address.index and address.name and address.id)
-                with socket.socket(family, socket.SOCK_DGRAM) as sock:
-                    sock.bind((host, 0))
-        self.assertTrue(all(a.prefix <= a.address.max_prefixlen for a in addresses))
-        routes = adapters.routes()
-        gateway = adapters.gateway(routes, addresses)
-        if gateway is not None:
-            self.assertIn(gateway, [r.gateway for r in routes])
+    if os.name == "nt":
+        def test_native_inventory_contains_bindable_loopback(self):
+            addresses = adapters.addresses()
+            for host, family in [("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6)]:
+                with self.subTest(host=host):
+                    address = adapters.select(addresses, host, family == socket.AF_INET6)
+                    self.assertIsNotNone(address)
+                    self.assertTrue(address.index and address.name and address.id)
+                    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                        sock.bind((host, 0))
+            self.assertTrue(all(a.prefix <= a.address.max_prefixlen for a in addresses))
+            routes = adapters.routes()
+            gateway = adapters.gateway(routes, addresses)
+            if gateway is not None:
+                self.assertIn(gateway, [r.gateway for r in routes])
 
 if __name__ == "__main__":
     unittest.main()

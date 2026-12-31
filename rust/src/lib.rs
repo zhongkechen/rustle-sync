@@ -28,8 +28,6 @@ pub mod hub;
 mod hub_io;
 #[cfg(unix)]
 mod lan;
-#[cfg(windows)]
-mod windows_adapters;
 #[cfg(unix)]
 mod links;
 #[cfg(any(unix, all(windows, test)))]
@@ -54,6 +52,8 @@ mod udp_limits;
 mod udp_listener;
 #[cfg(unix)]
 mod utp;
+#[cfg(windows)]
+mod windows_adapters;
 #[cfg(windows)]
 #[allow(dead_code)] // Foundation; integrate when the Windows filesystem port is ready.
 mod windows_file_io;
