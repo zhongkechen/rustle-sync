@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#![cfg(unix)]
 
 use anyhow::Result;
 use rustle_sync::volume_key::VolumeKey;

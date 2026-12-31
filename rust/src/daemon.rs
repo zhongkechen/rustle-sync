@@ -40,7 +40,9 @@ mod nat;
 mod native_master_records;
 mod settings;
 pub(crate) mod sqlite_store;
-mod startup_config;
+pub use crate::arguments::StorageProtection;
+use crate::startup_config::{self, read_config};
+pub use crate::startup_config::{print_config, SAMPLE_CONFIG};
 mod watch;
 mod web;
 
@@ -3145,17 +3147,6 @@ fn decode_query(value: &str) -> Result<Vec<u8>> {
     Ok(result)
 }
 
-pub fn print_config(path: Option<&Path>) -> Result<Value> {
-    match path {
-        Some(path) => {
-            let value = read_config(path)?;
-            startup_config::validate(&value)?;
-            Ok(value)
-        }
-        None => Ok(json!({})),
-    }
-}
-
 fn load_config(path: Option<&Path>) -> Result<Config> {
     match path {
         Some(path) => {
@@ -3172,102 +3163,6 @@ fn load_config(path: Option<&Path>) -> Result<Config> {
     }
 }
 
-pub const SAMPLE_CONFIG: &str = r#"// Rustle Sync sample configuration (JSON with // and /* */ comments).
-// Uncomment and adjust the options you want to override.
-// Restart the daemon (or click "Restart Daemon" in the macOS menu bar) after editing.
-{
-  // "device_name": "My Mac",
-  // "listening_address": "0.0.0.0",
-  // "listening_port": 36481,
-  // "bind_interface": "",
-  // "lan_discovery": true,
-  // "enable_ipv6": true,
-  // "enable_utp": true,
-  // "use_upnp": false,
-
-  // Periodic folder rescan interval in seconds (default: 600).
-  // "folder_rescan_interval": 600,
-  // "enable_file_system_notifications": true,
-  // "sync_extended_attributes": false,
-  // "ignore_symlinks": false,
-  // "download_limit": 0,
-  // "upload_limit": 0,
-  // "sync_trash_ttl": 30,
-
-  // Remote config URL for Tracker and Relay discovery.
-  // "sync_conf_url": "https://hub.example.com/sync.conf",
-  // "config_refresh_interval": 3600,
-  // "tracker_mode": "ha",
-
-  // Opt-in DHT bootstrap nodes (["public"] or explicit host:port entries).
-  // "dht_bootstrap_nodes": ["public"],
-
-  // Defaults for newly created/joined shares that omit explicit preferences.
-  // "folder_defaults": {
-  //   "use_tracker": false,
-  //   "use_relay": false,
-  //   "use_dht": false
-  // },
-
-  // Local management Web UI (the macOS menu bar launcher requires a loopback address).
-  // "webui": {
-  //   "listen": "127.0.0.1:8888",
-  //   "force_https": false,
-  //   "ssl_certificate": "",
-  //   "ssl_private_key": "",
-  //   "api_key": "",
-  //   "login": "",
-  //   "password": ""
-  // }
-}
-"#;
-
-fn strip_json_comments(data: &[u8]) -> Result<Vec<u8>> {
-    let mut decoded = Vec::with_capacity(data.len());
-    let mut position = 0;
-    let mut quoted = false;
-    while let Some(&byte) = data.get(position) {
-        let following = data.get(position + 1).copied();
-        match (quoted, byte, following) {
-            (true, b'\\', Some(next)) => {
-                decoded.extend([byte, next]);
-                position += 2;
-            }
-            (_, b'"', _) => {
-                quoted = !quoted;
-                decoded.push(byte);
-                position += 1;
-            }
-            (false, b'/', Some(b'/')) => {
-                position += data[position..]
-                    .iter()
-                    .position(|&byte| byte == b'\n')
-                    .unwrap_or(data.len() - position);
-                decoded.push(b' ');
-            }
-            (false, b'/', Some(b'*')) => {
-                let end = data[position + 2..]
-                    .windows(2)
-                    .position(|pair| pair == b"*/")
-                    .context("unterminated config comment")?;
-                position += end + 4;
-                decoded.push(b' ');
-            }
-            _ => {
-                decoded.push(byte);
-                position += 1;
-            }
-        }
-    }
-    Ok(decoded)
-}
-
-fn read_config(path: &Path) -> Result<Value> {
-    let data = fs::read(path)?;
-    let decoded = strip_json_comments(&data)?;
-    Ok(serde_json::from_slice(&decoded).context("invalid startup JSON configuration")?)
-}
-
 fn outbound_peer_limit(configured: Option<usize>) -> Result<usize> {
     let limit = configured.unwrap_or(10);
     ensure!(
@@ -3275,15 +3170,6 @@ fn outbound_peer_limit(configured: Option<usize>) -> Result<usize> {
         "max_parallel_peers must be an integer from 1 to 16"
     );
     Ok(limit)
-}
-
-/// Requested local storage policy, independent of management authentication.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
-pub enum StorageProtection {
-    #[default]
-    Auto,
-    Plain,
-    Encrypted,
 }
 
 /// Run the daemon until the process is stopped, using automatic mode selection.
@@ -4228,7 +4114,7 @@ mod management_io_tests {
 
     #[test]
     fn sample_config_strips_comments_and_validates() -> Result<()> {
-        let decoded = strip_json_comments(SAMPLE_CONFIG.as_bytes())?;
+        let decoded = startup_config::strip_json_comments(SAMPLE_CONFIG.as_bytes())?;
         let value: Value = serde_json::from_slice(&decoded)?;
         assert_eq!(value, json!({}));
         startup_config::validate(&value)?;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#![cfg(unix)]
 
 use rustle_sync::protected_object::{decode_parts, encode_parts};
 

@@ -78,7 +78,6 @@ from .watch import DirectoryWatcher
 
 
 log = logging.getLogger(__name__)
-CONFIG_COMMENT = re.compile(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', re.S)
 DEFAULT_RESCAN_INTERVAL = 600.0
 MAX_SYNC_INTERVAL = 3.0
 OBSERVATION_TTL = 600
@@ -3459,12 +3458,11 @@ class Node:
 
 def serve_main(args):
     from .http_api import ManagementServer
-    from .startup_config import validate_startup_config
+    from .startup_config import read_config, validate_startup_config
 
     config = {}
     if args.config:
-        content = CONFIG_COMMENT.sub(lambda match: match[1] or " ", args.config.read_text())
-        config = json.loads(content)
+        config = read_config(args.config)
         validate_startup_config(config)
     web = dict(config.get("webui", {}))
     if args.http is not None:

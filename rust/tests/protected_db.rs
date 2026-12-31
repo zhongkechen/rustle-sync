@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-#![cfg(feature = "protected-db")]
+#![cfg(all(unix, feature = "protected-db"))]
 
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection};
