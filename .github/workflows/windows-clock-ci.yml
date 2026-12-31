@@ -6,6 +6,12 @@ on:
     paths:
       - '.github/workflows/windows-clock-ci.yml'
       - 'rust/src/local_clock*'
+      - 'rust/src/schedule.rs'
+      - 'rust/src/rate.rs'
+      - 'rust/src/lib.rs'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - 'python/rustle_sync/bandwidth.py'
       - 'rust/src/daemon/settings.rs'
       - 'python/rustle_sync/schedule.py'
       - 'python/rustle_sync/daemon.py'
@@ -15,6 +21,12 @@ on:
     paths:
       - '.github/workflows/windows-clock-ci.yml'
       - 'rust/src/local_clock*'
+      - 'rust/src/schedule.rs'
+      - 'rust/src/rate.rs'
+      - 'rust/src/lib.rs'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - 'python/rustle_sync/bandwidth.py'
       - 'rust/src/daemon/settings.rs'
       - 'python/rustle_sync/schedule.py'
       - 'python/rustle_sync/daemon.py'
@@ -28,7 +40,7 @@ jobs:
   local-clock:
     name: Native Windows weekly rule clock foundation
     runs-on: windows-2025
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,3 +57,6 @@ jobs:
           & "$env:RUNNER_TEMP/local-clock-tests.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python python/tests/test_schedule.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run stable cargo test --locked --manifest-path rust/Cargo.toml --lib schedule::tests::weekly_policy_drives_real_socket_and_reloaded_schedule
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

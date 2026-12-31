@@ -36,8 +36,10 @@ mod local_clock;
 mod management_http;
 #[cfg(unix)]
 mod peer;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, test)))]
 mod rate;
+#[cfg(any(unix, all(windows, test)))]
+mod schedule;
 #[cfg(unix)]
 mod relay;
 mod socket_wait;

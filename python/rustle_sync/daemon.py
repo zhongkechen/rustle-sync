@@ -66,7 +66,7 @@ from .protocol import (
     LocalPeerError, SocketWire, StandardKey,
 )
 from .relay import RelayPool
-from .schedule import current_rule, rate, schedule_rules
+from .schedule import effective_policy, rate, schedule_rules
 from .share_links import encode_folder_link, normalize_link_url
 from .store import FolderConfig, FileRecord, Store
 from .socket_binding import bind_tcp_server, bind_peer_udp, dht_uses_peer_socket
@@ -3353,12 +3353,13 @@ class Node:
             self._refresh_transfer_policy()
 
     def _refresh_transfer_policy(self):
-        download, upload = self.rates["dlrate"], self.rates["ulrate"]
-        rule = current_rule(self.schedule_enabled, self.rules, localtime)
-        if rule is not None:
-            download, upload = rule.down_limit, rule.up_limit
-        self.schedule_paused = download == upload == 0
-        paused = self.manual_paused or self.schedule_paused
+        policy = effective_policy(
+            self.schedule_enabled, self.rules, localtime, self.rates["dlrate"],
+            self.rates["ulrate"], self.manual_paused,
+        )
+        download, upload = policy.download, policy.upload
+        self.schedule_paused = policy.schedule_paused
+        paused = policy.paused
         directions_changed = (download == 0, upload == 0) != (self.download.limit == 0, self.upload.limit == 0)
         if not self.paused and (paused or directions_changed):
             self.interrupt_peers()
