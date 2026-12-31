@@ -14,4 +14,4 @@
 | [ADR 0006](0006-web-ui-form-login.zh-CN.md) | 提议 | 为 Web UI 默认提供登录表单，保留可选的 HTTP Basic Auth 弹窗和现有管理 API 客户端的认证方式。 |
 | [ADR 0007](0007-dht-peer-discovery.zh-CN.md) | 已实现 | 按文件夹启用的 BEP 5 DHT 对端发现、隐私取舍及排除其他路径的独立验证方法。 |
 | [ADR 0008](0008-quic-direct-transport.zh-CN.md) | 提议 | 在 TCP 和 uTP 之外新增基于 UDP 的可选 QUIC v1 对端直连传输。 |
-| [ADR 0009](0009-legacy-readonly-egress-for-pq-shares.zh-CN.md) | 提议 | 为后量子共享提供可选的、仅限本节点的单向旧协议只读出口（`G/H`、`A/B`、`D/E/F`），便于老客户端平滑过渡。 |
+| [ADR 0009](0009-legacy-readonly-egress-for-pq-shares.zh-CN.md) | 提议 | 为后量子共享提供可选的、仅限本节点的单向旧协议只读出口（`G/H`、`A/B`、`D/E/F`），并支持现有旧协议读写共享在单节点原地升级为后量子共享的同时保持对原只读订阅者的兼容。 |
