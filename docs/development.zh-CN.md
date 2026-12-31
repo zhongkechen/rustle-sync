@@ -405,4 +405,6 @@ python3 -m unittest discover -s e2e/tests -p test_release_version.py
 
 跨主机互操作、已安装 DMG 和最低 macOS 支持版本的实机验收请使用 [macOS / Linux 手工清单](macos-linux-acceptance.zh-CN.md)。同主机 CI 不能替代这些测试结果。
 
+Windows 已发布客户端互操作的可重复**手工**验收矩阵（不是通过报告）见 [Windows 互操作验收清单](windows-released-client-acceptance.zh-CN.md)。
+
 [返回文档目录](../README.zh-CN.md#更多详细文档)

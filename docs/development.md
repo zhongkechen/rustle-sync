@@ -694,4 +694,6 @@ Use only a disposable or isolated Mac/VM without personal data, persistent crede
 
 For physical cross-host interoperability, an installed DMG and minimum supported macOS acceptance, use the [manual macOS / Linux checklist](macos-linux-acceptance.md). Same-host CI does not replace those results.
 
+For a repeatable **manual** Windows released-client acceptance matrix (not a passing report), see the [Windows interoperability checklist](windows-released-client-acceptance.md).
+
 [Back to the documentation index](../README.md#more-documentation)
