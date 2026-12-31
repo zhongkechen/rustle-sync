@@ -17,6 +17,7 @@ from sync_scenarios import wait_for, write
 
 def serve_fixture():
     from rustle_sync.__main__ import main
+    from rustle_sync import peer
     from rustle_sync.peer import PeerSession
 
     ordinary = PeerSession.state
@@ -26,7 +27,7 @@ def serve_fixture():
         if kind not in (b"get_files", b"get_files_next"):
             return ordinary(self, chan, channel, message, record_size)
         if kind == b"get_files":
-            channel.files = self.tree.query(message[b"paths"])
+            channel.files = (channel.tree or self.tree).query(message[b"paths"])
             channel.offset = 0
         limit = int(Path("page-size").read_text())
         page = channel.files[channel.offset:channel.offset + limit]
@@ -36,17 +37,34 @@ def serve_fixture():
         with Path("pages-sent").open("a") as handle:
             print(kind.decode(), len(page), more, file=handle)
 
-    PeerSession.state = state  # Only the sender's batching differs.
+    def passive_poll(session):
+        # The dedicated fixture supplies signed pages when queried, but must
+        # not proactively offer them before the receiver exercises its pull.
+        # Leave the ordinary incoming receive/upload loop active and don't
+        # mark this deliberately skipped reconcile as successful.
+        session.reconcile_deferred = True
+        return False
+
+    PeerSession.state = state
+    peer.reconcile = passive_poll
     main()
 
 
-def create_share(owner):
+def create_share(owner, *, wait_complete=False):
     paths = {f"bulk/entry-{i:04d}": f"manifest fixture {i}".encode() for i in range(514)}
     owner.start(10)
     share = owner.add("ab")
     (owner.share / "bulk").mkdir()
     for path, payload in paths.items():
         (owner.share / path).write_bytes(payload)
+    if wait_complete:
+        # The dedicated sender is a Rustle fixture; verify that its scanner
+        # has signed the entire directory before opening a target session.
+        # Otherwise the first root could contain a partial manifest and a
+        # later incremental fetch would correctly have different page sizes.
+        expected = dict.fromkeys((*paths, "bulk"), 1)
+        wait_for("complete source signed manifest", 25,
+                 lambda: signed_history_matches(owner, share["id"], expected))
     return share["read_key"], paths
 
 
@@ -285,14 +303,15 @@ class ManifestPageTests(DaemonTestCase):
 
     @requires_version("v3", feature="selective-sync", peer_fixture="signed-manifest page writer")
     def test_large_signed_manifest_pages(self):
-        # Stock peers batch at 256; only this sender's test fixture forces wider pages.
+        # The dedicated passive sender serves authentic signed manifests at
+        # fixed page sizes; the target must actually pull and persist them.
         directory = str(Path(__file__).resolve().parent)
         bootstrap = (
             f"import sys; sys.path.insert(0, {directory!r}); "
             "from test_manifest_pages import serve_fixture; serve_fixture()"
         )
         owner = self.make_node("manifest-owner", command=rustle_spec([sys.executable, "-c", bootstrap]))
-        read_key, paths = create_share(owner)
+        read_key, paths = create_share(owner, wait_complete=True)
         sent = owner.root / "pages-sent"
         chosen = sorted(paths)[-1]
         expected_count = len(paths) + 1  # Include the signed directory entry.

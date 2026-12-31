@@ -276,8 +276,8 @@ class Folder:
 
     def metadata_only_reader(self):
         with self.lock:
-            return (self.key.kind == "B" and self.config.selective
-                    and not self.config.selected)
+            return (isinstance(self.key, StandardKey) and self.key.kind == "B"
+                    and self.config.selective and not self.config.selected)
 
     def try_metadata_import(self, root):
         with self.lock:
