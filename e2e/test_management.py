@@ -7,7 +7,6 @@ from contextlib import closing
 from hashlib import sha1, shake_256
 import json
 import os
-import pwd
 import socket
 import sqlite3
 import sys
@@ -55,10 +54,18 @@ class ManagementTests(DaemonTestCase):
                              "install": "standalone", "placeholders_enabled": True}})
             code, system = call("getsysteminfo")
             self.assertEqual(code, 200)
-            try:
-                username = pwd.getpwuid(os.geteuid()).pw_name
-            except KeyError:
-                username = ""
+            if sys.platform == "win32":
+                # Native login identity, not a POSIX uid or an environment hint.
+                try:
+                    username = os.getlogin()
+                except OSError:
+                    username = ""
+            else:
+                import pwd
+                try:
+                    username = pwd.getpwuid(os.geteuid()).pw_name
+                except KeyError:
+                    username = ""
             self.assertEqual(system, {"status": 200, "value": {
                 "os": "macos" if sys.platform == "darwin" else sys.platform,
                 "hostname": socket.gethostname(), "language": "zh-CN", "username": username}})

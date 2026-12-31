@@ -194,11 +194,42 @@ class TransferJobDaemonTests(unittest.TestCase):
                 self.assertEqual(preview["files_count"], 3)
                 self.assertFalse(preview["expired"])
 
-                recv_job = n2.add_slave_job(committed["link"], searchlan=False)
-                self.assertEqual(recv_job["state"], JOB_STATE_WORKING)
+                persisted = []
+                saved = s2.put_job
 
-                done = wait_until(lambda: n2.get_job(recv_job["id"])["state"] == JOB_STATE_FINISHED, timeout=20.0)
-                self.assertTrue(done, f"Receiver job did not finish: {n2.get_job(recv_job['id'])}")
+                def observe_commit(job_id, record, **kwargs):
+                    saved(job_id, record, **kwargs)
+                    if record["state"] == JOB_STATE_FINISHED:
+                        # Inspect the first durable terminal snapshot, before
+                        # any later cleanup could hide a split registration.
+                        persisted.append((
+                            next(job["state"] for job in s2.jobs() if job["id"] == job_id),
+                            job_folder_id(job_id) in {config.id for config in s2.folders()},
+                        ))
+
+                first_publication = []
+                original_lock = n2.lock
+
+                class ObserveUnlock:
+                    def __enter__(self):
+                        return original_lock.__enter__()
+
+                    def __exit__(self, *exc):
+                        if not first_publication:
+                            for record in n2.transfer_jobs.values():
+                                if record.state == JOB_STATE_FINISHED:
+                                    first_publication.append(record.id in n2.job_folders)
+                        return original_lock.__exit__(*exc)
+
+                with patch.object(s2, "put_job", side_effect=observe_commit), \
+                        patch.object(n2, "lock", ObserveUnlock()):
+                    recv_job = n2.add_slave_job(committed["link"], searchlan=False)
+                    self.assertEqual(recv_job["state"], JOB_STATE_WORKING)
+
+                    done = wait_until(lambda: n2.get_job(recv_job["id"])["state"] == JOB_STATE_FINISHED, timeout=20.0)
+                    self.assertTrue(done, f"Receiver job did not finish: {n2.get_job(recv_job['id'])}")
+                self.assertEqual(persisted, [(JOB_STATE_FINISHED, False)])
+                self.assertEqual(first_publication, [False])
 
                 final = n2.get_job(recv_job["id"])
                 self.assertEqual(final["progress"], 100)
@@ -272,6 +303,8 @@ class TransferJobDaemonTests(unittest.TestCase):
                     jid = receive["id"]
                     self.assertTrue(wait_until(lambda: receiver.get_job(jid)["state"] == JOB_STATE_ERROR))
                 final = receiver.get_job(jid)
+                self.assertNotIn(jid, receiver.job_folders)
+                self.assertNotIn(job_folder_id(jid), {config.id for config in receiver_store.folders()})
                 self.assertIn("injected delivery write failure", final["error"])
                 self.assertEqual([file["tree_path"] for file in final["delivered_files"]], ["a.txt"])
                 self.assertEqual((dest / "a.txt").read_bytes(), b"existing file")

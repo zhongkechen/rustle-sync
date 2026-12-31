@@ -42,6 +42,9 @@ def port_lease_scope():
 
 
 def acquire_port_lease(stack, port):
+    if sys.platform == "win32":
+        from windows_port_lease import acquire_port_lease as native_lease
+        return native_lease(stack, port)
     # Independent runner installations can have distinct TMPDIRs but the
     # same network namespace. Use a stable, owner-only host directory.
     # Do not unlink lock files: another process could lock the old inode
@@ -104,11 +107,50 @@ def macos_fixture_port_range():
     return max(available, key=len)
 
 
+def windows_fixture_port_range():
+    # Windows can configure different dynamic ranges for IPv4/IPv6 and
+    # TCP/UDP. Do not parse locale-specific labels or change host settings.
+    blocked = []
+    netsh = "netsh.exe"
+    if os.name == "nt":
+        # Do not resolve a similarly named executable in the fixture checkout.
+        root = Path(os.environ["SystemRoot"])
+        if not root.is_absolute():
+            raise RuntimeError("Invalid Windows system root")
+        netsh = str(root / "System32" / netsh)
+    for family in ("ipv4", "ipv6"):
+        for protocol in ("tcp", "udp"):
+            output = subprocess.check_output(
+                [netsh, "interface", family, "show", "dynamicport", protocol],
+                text=True, errors="replace", timeout=10,
+            )
+            numbers = re.findall(r"(?m)[:：]\s*([0-9]+)[ \t]*\r?$", output)
+            if len(numbers) != 2:
+                raise RuntimeError("Cannot read Windows dynamic port range")
+            first, count = map(int, numbers)
+            if not 1 <= first <= 65535 or not 1 <= count <= 65536 - first:
+                raise RuntimeError("Invalid Windows dynamic port range")
+            blocked.append((first, first + count - 1))
+    available = []
+    cursor = 1024
+    for start, end in sorted(blocked):
+        if cursor < start:
+            available.append(range(cursor, start))
+        cursor = max(cursor, end + 1)
+    if cursor <= 65535:
+        available.append(range(cursor, 65536))
+    if not available:
+        raise RuntimeError("No Windows E2E listener ports outside dynamic ranges")
+    return max(available, key=len)
+
+
 @lru_cache(maxsize=1)
 def fixture_port_range():
     """Choose explicit listener ports outside the host's ephemeral range."""
     if sys.platform == "darwin":
         return macos_fixture_port_range()
+    if sys.platform == "win32":
+        return windows_fixture_port_range()
     # Linux normally allocates ephemeral ports from 32768. Respect a
     # customized Linux range without changing host sysctls.
     try:
@@ -144,9 +186,15 @@ def reserve_port(stack, host, family, kind, port=0):
             try:
                 for protocol in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
                     probe = probes.enter_context(socket.socket(family, protocol))
+                    if sys.platform == "win32":
+                        probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                     probe.bind((host, candidate))
             except OSError as exc:
-                if exc.errno != errno.EADDRINUSE:
+                # Windows excluded/reserved ports can reject ordinary binds
+                # with WSAEACCES. Treat only this candidate as unavailable.
+                if exc.errno != errno.EADDRINUSE and not (
+                    sys.platform == "win32" and getattr(exc, "winerror", None) == 10013
+                ):
                     raise
                 continue
             if worker_ports is not None:
