@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io;
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -211,7 +212,85 @@ struct State {
     seen_identity: bool,
     same_root: bool,
     tree: Option<Arc<Tree>>,
-    files: VecDeque<Value>,
+    files: Option<ManifestCursor>,
+}
+
+/// A cursor pins the immutable tree advertised for this query. Keep only
+/// nonoverlapping requested prefixes and the last returned path, not a clone
+/// of every matching signed record. Repeated or nested requests must yield
+/// each record once, in component order, as the former full-tree scan did.
+struct ManifestCursor {
+    tree: Arc<Tree>,
+    prefixes: VecDeque<RelativePath>,
+    after: Option<RelativePath>,
+    remaining: usize,
+}
+
+impl ManifestCursor {
+    fn new(tree: Arc<Tree>, mut paths: Vec<RelativePath>) -> Self {
+        paths.sort_unstable();
+        let mut prefixes: VecDeque<RelativePath> = VecDeque::new();
+        for path in paths {
+            if !prefixes
+                .back()
+                .is_some_and(|parent| path.starts_with(parent))
+            {
+                prefixes.push_back(path);
+            }
+        }
+        // The wire response includes an exact remaining count. Counting
+        // ranges needs no record copies and does not visit unrelated paths.
+        let remaining = prefixes
+            .iter()
+            .map(|prefix| {
+                if prefix.is_empty() {
+                    tree.entries.len()
+                } else {
+                    tree.entries_under(prefix).count()
+                }
+            })
+            .sum();
+        Self {
+            tree,
+            prefixes,
+            after: None,
+            remaining,
+        }
+    }
+
+    fn page(&mut self, limit: usize) -> Vec<Value> {
+        let count = limit.min(self.remaining);
+        let mut result = Vec::with_capacity(count);
+        while result.len() < count {
+            let Some(prefix) = self.prefixes.front() else {
+                break;
+            };
+            let lower = self.after.as_ref().map_or(Included(prefix), Excluded);
+            let room = count - result.len();
+            let mut last = None;
+            let mut returned = 0;
+            for (path, entry) in self
+                .tree
+                .entries
+                .range::<RelativePath, _>((lower, Unbounded))
+                .take_while(|(path, _)| path.starts_with(prefix))
+                .take(room)
+            {
+                result.push(entry.clone());
+                last = Some(path);
+                returned += 1;
+            }
+            if returned < room {
+                self.prefixes.pop_front();
+                self.after = None;
+            } else {
+                self.after = last.cloned();
+            }
+        }
+        debug_assert_eq!(result.len(), count);
+        self.remaining -= result.len();
+        result
+    }
 }
 
 impl Session {
@@ -784,6 +863,7 @@ impl Session {
                     let root = bytes(tree.root());
                     state.same_root = message.data("hash").is_ok_and(|hash| hash == tree.root());
                     state.tree = Some(tree);
+                    state.files = None;
                     let mut response = dict([
                         ("m", bytes(b"root")),
                         ("hash", root),
@@ -904,19 +984,21 @@ impl Session {
                             .tree
                             .as_ref()
                             .context("manifest request preceded root request")?;
-                        state.files = tree
-                            .entries
-                            .iter()
-                            .filter(|(path, _)| paths.iter().any(|prefix| path.starts_with(prefix)))
-                            .map(|(_, entry)| entry.clone())
-                            .collect();
+                        state.files = Some(ManifestCursor::new(Arc::clone(tree), paths));
                     }
-                    let page = state.files.len().min(FILE_PAGE);
-                    let entries = state.files.drain(..page).collect();
+                    let (entries, remaining) = if let Some(cursor) = &mut state.files {
+                        let page = cursor.page(FILE_PAGE);
+                        (page, cursor.remaining)
+                    } else {
+                        (Vec::new(), 0)
+                    };
+                    if remaining == 0 {
+                        state.files = None;
+                    }
                     dict([
                         ("m", bytes(b"files")),
                         ("files", Value::List(entries)),
-                        ("more", int(state.files.len())),
+                        ("more", int(remaining)),
                     ])
                 }
                 b"get_have_pieces" => {
@@ -2741,6 +2823,81 @@ mod tests {
             assert_eq!(result.is_ok(), retry && !second_close, "{result:?}");
             assert_eq!(channel != first, retry);
             assert_eq!(session.outbound.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_cursor_matches_full_scan_for_overlapping_component_prefixes() -> Result<()> {
+        for version in [2, 4] {
+            let key = ShareKey::generate(Some(version), None)?;
+            let mut entries = BTreeMap::new();
+            let mut paths = vec![
+                query_path(b"a"),
+                query_path(b"a-else"),
+                query_path(b"ab"),
+                query_path(b"b"),
+                query_path(b"b/x"),
+                query_path(b"z"),
+            ];
+            for i in 0..600 {
+                paths.push(query_path(format!("a/file-{i:04}").as_bytes()));
+            }
+            // Signed records, including an ancestor tombstone with children.
+            for (index, path) in paths.into_iter().enumerate() {
+                let main = dict([
+                    ("path", Value::List(path.iter().map(bytes).collect())),
+                    ("state", int(if index % 3 == 0 { 1 } else { 2 })),
+                    ("type", int(if path.len() == 1 { 2 } else { 1 })),
+                    ("owner", bytes([9; 20])),
+                    ("time", int(index + 1)),
+                    ("otime", int(index + 1)),
+                    ("size", int(0)),
+                ]);
+                entries.insert(path, key.sign(main)?);
+            }
+            let tree = Arc::new(Tree::new(entries, &key)?);
+            for request in [
+                vec![],
+                vec![query_path(b"missing")],
+                vec![
+                    query_path(b"//a//file-0002/"),
+                    query_path(b"b"),
+                    query_path(b"/a/"),
+                    query_path(b"a"),
+                    query_path(b"ab"),
+                    query_path(b"missing"),
+                ],
+                vec![query_path(b"a"), query_path(b"//"), query_path(b"b/x")],
+            ] {
+                let expected: Vec<_> = tree
+                    .entries
+                    .iter()
+                    .filter(|(path, _)| request.iter().any(|prefix| path.starts_with(prefix)))
+                    .map(|(_, entry)| encode(entry))
+                    .collect();
+                let mut cursor = ManifestCursor::new(Arc::clone(&tree), request);
+                assert_eq!(cursor.remaining, expected.len());
+                let mut actual = Vec::new();
+                loop {
+                    let page = cursor.page(FILE_PAGE);
+                    assert!(page.len() <= FILE_PAGE);
+                    for entry in &page {
+                        key.verify_entry(
+                            key.signer.as_ref().map(|s| s.verifying_key()).as_ref(),
+                            entry,
+                        )?;
+                    }
+                    actual.extend(page.iter().map(encode));
+                    assert_eq!(cursor.remaining, expected.len() - actual.len());
+                    if cursor.remaining == 0 {
+                        break;
+                    }
+                    assert!(!page.is_empty());
+                }
+                assert_eq!(actual, expected);
+                assert!(cursor.page(FILE_PAGE).is_empty());
+            }
         }
         Ok(())
     }

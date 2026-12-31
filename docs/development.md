@@ -178,7 +178,7 @@ cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --targ
 python -m unittest discover -s python/tests -p test_socket_binding.py -v
 ```
 
-The [Windows transport bridge check](../.github/workflows/windows-bridge.yml)
+The [Windows transport bridge check](../.github/workflows/windows-ci.yml)
 runs these unit tests, including exclusive binding, wrong-connector rejection,
 deadline, nonblocking reads, large transfer and half-close. The UDP tests use
 real IPv4 and IPv6 loopback datagrams in both directions on a single wildcard
@@ -211,7 +211,7 @@ for FIN. Standard Rust TLS handshake waits use one monotonic deadline;
 incoming waits observe pause/shutdown cancellation at least every 250 ms
 while idle.
 
-The [native socket-wait checks](../.github/workflows/windows-socket-wait.yml)
+The [native socket-wait checks](../.github/workflows/windows-ci.yml)
 exercise the production modules on real sockets: deadline, cancellation,
 unread data, abortive close, half-close, repeated connect/disconnect and
 two-way 2 MiB payloads with constrained buffers and slow reads. On native
@@ -860,6 +860,8 @@ live-file metadata in transactions of at most 128 candidates, releasing the
 folder index lock between batches. Placeholder reconciliation is coalesced
 across the incoming update, rather than repeated for each row.
 
+
+For the separate manifest-serving cursor experiment with a stopped signed history, see the [benchmark and measured results](../benchmarks/tombstone_manifest.md).
 
 ## Verify local storage
 
