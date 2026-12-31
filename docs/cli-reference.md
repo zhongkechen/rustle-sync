@@ -159,3 +159,15 @@ and [migration limitations](../python/docs/cli.md#migrate-a-stopped-clients-stat
 The ordinary read-only CLI does not grant write access: only a writable key
 permits publication/deletion. Do not assume imported, recovered or copied
 state is globally complete or current; compare it against a trusted source.
+
+### Text encoding
+
+Configuration JSON/JSONC and textual key files use strict UTF-8. One leading
+UTF-8 BOM is accepted; CRLF and LF line endings are accepted. UTF-16 and
+malformed UTF-8 are rejected, even inside JSONC comments. Key tokens themselves
+remain ASCII; the peer-ID file keeps its separate raw-byte or legacy hexadecimal format.
+CLI inspection and list output are UTF-8 without a BOM, with LF line endings,
+including when redirected to a file or pipe. PowerShell 7.4+ native stdout
+redirection preserves these bytes; older shells may transcode output themselves.
+Native Windows verification currently covers installed CLI inspection only;
+synchronization, daemon startup and migration remain unsupported on Windows.

@@ -143,3 +143,12 @@ curl -fsS http://127.0.0.1:8080/shares/open -o /dev/null
 ```
 
 HTTP 配置响应不能证明实际 Tracker/Relay 传输。参见[Hub 部署](rustle-sync-hub.zh-CN.md)、[守护进程部署](rustle-sync-daemon.zh-CN.md)、[离线恢复](../python/docs/cli.zh-CN.md#从加密副本离线恢复)及[迁移限制](../python/docs/cli.zh-CN.md#迁移已停止客户端的状态)。普通只读 CLI 不会授予写权限：发布/删除需要可写密钥。不要假定导入、恢复或复制的状态具有全局完整性或时效性，应与可信来源核对。
+
+### 文本编码
+
+JSON/JSONC 配置及文本密钥文件均采用严格的 UTF-8 编码。允许文件开头有一个
+UTF-8 BOM，并接受 CRLF 和 LF 换行。UTF-16 或无效 UTF-8（包括 JSONC 注释中
+的无效字节）会被拒绝。密钥本身仍为 ASCII；节点 ID 文件保持原有的原始字节或旧版十六进制格式。CLI 配置检查和列表输出使用无 BOM 的 UTF-8 及 LF 换行，包括重定向
+到文件或管道时。PowerShell 7.4 及以上版本的原生命令标准输出重定向可保留这些
+字节；旧版 shell 可能自行转码。目前原生 Windows 验证仅涵盖已安装 CLI 的配置
+检查；Windows 尚不支持同步、守护进程启动或迁移。

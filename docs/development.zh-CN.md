@@ -20,7 +20,7 @@ brew install openssl@3
 bash packaging/macos/build-dmg.sh
 ```
 
-构建会生成 `dist/rustle-sync-<版本>-macos-arm64.dmg` 和 `.sha256` 校验文件。从源码构建 Linux 独立二进制请参见 [Linux 打包指南](../packaging/linux/README.md)。开发构建不是发布包；安装已发布版本参见[快速开始](../README.zh-CN.md#安装)。
+构建会生成 `dist/rustle-sync-<版本>-macos-arm64.dmg` 和 `.sha256` 校验文件。从源码构建 Linux 独立二进制请参见 [Linux 打包指南](../packaging/linux/README.md)。开发构建不是发布包；安装已发布版本参见[安装与运行模式](installation.zh-CN.md)。
 
 共用打包资源统一在仓库根目录的 [`resources/`](../resources/) 中维护：[`assets/`](../resources/assets/) 保存 Web 界面资源，[`sql/`](../resources/sql/) 保存唯一的 SQLite 建表脚本。Python 和 Rust 的源码目录通过符号链接引用这些资源，发布包各自包含所需文件；位于 [`packaging/containers/`](../packaging/containers/) 的容器构建直接从该目录复制。在 Windows 上从源码开发时，请启用 Git 的符号链接支持。
 
@@ -30,6 +30,68 @@ bash packaging/macos/build-dmg.sh
 | 发布、落盘和本地过滤 | [publish.py](../python/rustle_sync/publish.py)、[filesystem.py](../python/rustle_sync/filesystem.py)、[ignore.py](../python/rustle_sync/ignore.py) |
 | 守护进程、管理接口和界面 | [daemon.py](../python/rustle_sync/daemon.py)、[http_api.py](../python/rustle_sync/http_api.py)、[webui.py](../python/rustle_sync/webui.py) |
 | 本地状态和索引 | [store.py](../python/rustle_sync/store.py)、[index.py](../python/rustle_sync/index.py)、[sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
+
+## Windows 启动基础验证（仅开发）
+
+当前尚不支持 Windows 原生同步。作为
+[#110](https://github.com/zhongkechen/rustle-sync/issues/110) 的首个打包步骤，
+Windows x64 runner 在全新环境中构建并安装 Python wheel。使用 PowerShell 7
+和 Python 3.13 或 3.14（x64），在仓库根目录执行：
+
+```powershell
+./packaging/windows/test_python_wheel.ps1
+```
+
+即使 Git 将符号链接检出为普通文件，该脚本也会从 `resources/` 复制唯一的
+Web UI 资源、SQLite 建表脚本以及 TLS 参数。脚本在临时目录中构建 wheel，
+在源码目录之外安装，并验证可执行文件的版本、帮助、子命令发现、配置检查以及
+打包资源的完整字节内容。运行时操作在访问状态目录或启动网络监听之前明确拒绝执行。
+Windows 基础验证工作流不替代现有的 Linux/macOS 必需检查，也不发布版本。
+
+Windows MSVC Rust **配置检查基础版** 与 Unix 守护进程共用命令行参数定义及启动配置
+校验器。在 Windows x64 上安装 PowerShell 7、Python 3.13 和 rustup 后执行：
+
+```powershell
+./packaging/windows/test_rust_cli.ps1
+```
+
+脚本复制规范 Rust 前端资源、SQL 建表脚本、TLS 参数及测试向量，使用锁定依赖和
+`x86_64-pc-windows-msvc` 工具链构建及测试，验证源码包资源与 PE 架构，并在源码
+目录之外运行实际 Release 模式可执行文件。支持帮助、版本和启动配置检查；同步
+操作在读取状态、密钥或绑定端口前明确拒绝执行。此基础版本尚未链接 Unix 专属的
+OpenSSL/SQLite 后端，不能运行 Windows 原生同步。不会安装或发布正式版本。
+Windows 文件系统与网络操作、后端依赖和完整的原生互操作验证仍由
+[#109](https://github.com/zhongkechen/rustle-sync/issues/109) 跟进。
+
+### Windows 开发版 CLI ZIP（不是安装包或正式版本）
+
+作为 [#121](https://github.com/zhongkechen/rustle-sync/issues/121) 的初始打包验证，
+使用前述工作流实际生成的 MSVC 配置检查可执行文件，可在临时目录内构建和验证
+开发版独立 CLI ZIP：
+
+```powershell
+./packaging/windows/test_rust_cli.ps1 -ValidateDevelopmentZip
+```
+
+PR CI 自动执行此可选检查。它校验源码和可执行文件版本、AMD64 PE32+ 架构，并
+打包程序、MPL-2.0 许可证、开发版说明以及文件摘要清单。验证 SHA-256 校验文件、
+ZIP 文件集合与全部内容，并在全新目录中运行解压的可执行文件。对于相同的输入
+字节，ZIP 字节可重复，不代表 Rust 编译产物本身可重复。此基础版无需前端资源、
+SQL 建表脚本或 TLS 参数，这些规范资源仍在源码包中单独验证。任务清理阶段删除
+临时 ZIP；不会签名、安装、上传 GitHub、发布或修改 PATH。
+
+仅用于本地开发，可检查已构建的 MSVC 基础可执行文件，并将临时 ZIP 保存在新目录：
+
+```powershell
+python packaging/windows/cli_bootstrap_zip.py ./rustle-sync.exe ./development-output
+```
+
+可选的 `--tag vX.Y.Z --ref refs/tags/vX.Y.Z` 参数只校验预期标签与源码版本是否
+一致，不会发布任何版本。生成的压缩包始终标记为开发版；脚本拒绝在实际标签工作流
+中运行，也拒绝已启用同步功能的可执行文件。SHA-256 只能校验完整性，不是可信发布者
+签名。正式 Windows 版本仍需经验证的完整守护进程和 CLI、托盘应用与每用户安装包、
+可信 Authenticode 签名及时间戳、签名及最终校验和验证，以及干净 Windows 虚拟机的
+安装、同步、升级和卸载实测。WinGet 另行评估，须在首个直接下载版本行为验证之后。
 
 ## GitHub issue 和 PR 标签
 
@@ -404,7 +466,7 @@ push 工作流保留路径过滤，发布检查独立于 PR 的测试选择。�
 
 ```bash
 python3 packaging/check_release_version.py
-python3 packaging/check_release_version.py --tag v0.6.0 --ref refs/tags/v0.6.0 --prerelease false
+python3 packaging/check_release_version.py --tag v0.6.1 --ref refs/tags/v0.6.1 --prerelease false
 python3 -m unittest discover -s e2e/tests -p test_release_version.py
 ```
 
@@ -427,5 +489,7 @@ python3 -m unittest discover -s e2e/tests -p test_release_version.py
 仅使用可清理或隔离的 Mac/VM，不保留个人数据、长期凭据、敏感内网访问权限或签名密钥；公开仓库的工作流可能尝试使用已注册的自建 runner。选择器中的仓库所有者、同仓库及事件检查属于纵深防御，而非对恶意工作流变更的隔离边界。GitHub [建议仅为私有仓库使用自建 runner](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)。当前工作流中外部 fork PR 走 GitHub 托管 runner。预装 Xcode Command Line Tools、Homebrew 的 OpenSSL 3、Rust stable 和 rustfmt、Python 3.13（`brew install python@3.13`）、Node 和 Chrome 或 Chromium。自建 E2E 使用 runner 用户 PATH 或 Homebrew 中的 Python 3.13，缺少时安装对应 Homebrew formula，并为 launchd 服务补充标准 Apple Silicon Homebrew 和 rustup 路径，创建任务独立的 venv。仅 GitHub 托管机器运行 `actions/setup-python`；不要在自建 Mac 上创建 `/Users/runner` 或修改其权限。确保 runner 用户的临时目录可写并使用一次性测试数据。仅 GitHub 托管的 macOS E2E 和 DMG 任务使用远程 Rust cache action。自建任务复用本地持久化 Cargo registry，跳过远程缓存恢复和保存，避免任务结束时缓存上传超时；编译、测试和产物验证仍为必需。
 
 跨主机互操作、已安装 DMG 和最低 macOS 支持版本的实机验收请使用 [macOS / Linux 手工清单](macos-linux-acceptance.zh-CN.md)。同主机 CI 不能替代这些测试结果。
+
+Windows 已发布客户端互操作的可重复**手工**验收矩阵（不是通过报告）见 [Windows 互操作验收清单](windows-released-client-acceptance.zh-CN.md)。
 
 [返回文档目录](../README.zh-CN.md#更多详细文档)

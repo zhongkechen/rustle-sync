@@ -414,10 +414,10 @@ impl Stream {
     }
 
     pub(crate) fn advanced_opening(mut self, length: [u8; 4]) -> Result<(TcpStream, [u8; 32])> {
-        ensure!(
-            u32::from_be_bytes(length) == 44,
-            "invalid advanced TLS opening length"
-        );
+        let length = u32::from_be_bytes(length);
+        if length != 44 {
+            return Err(InvalidOpeningLength(length).into());
+        }
         let mut greeting = [0; 44];
         read_exact(&mut self, &mut greeting)?;
         let share = decode(&greeting)?.data("share")?.try_into()?;
@@ -427,6 +427,18 @@ impl Stream {
         }
     }
 }
+
+/// Keep the ordinary error text independent of the untrusted opening bytes.
+#[derive(Debug)]
+pub(crate) struct InvalidOpeningLength(pub(crate) u32);
+
+impl std::fmt::Display for InvalidOpeningLength {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("invalid advanced TLS opening length")
+    }
+}
+
+impl std::error::Error for InvalidOpeningLength {}
 
 impl Read for Stream {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
