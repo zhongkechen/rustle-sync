@@ -1357,7 +1357,7 @@ class PeerIdAndCliTests(unittest.TestCase):
         key_file.write_bytes(WRITE_KEY)
         peer_file = self.folder / "peer.id"
         with (
-            patch("rustle_sync.__main__.Client") as mock_client_cls,
+            patch("rustle_sync.client.Client") as mock_client_cls,
             patch("sys.argv", [
                 "rustle_sync", "cli", "--peer", f"{ADDRESS}:{PORT}",
                 "--key-file", str(key_file),
@@ -1394,7 +1394,7 @@ class PeerIdAndCliTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 2)
 
         with (
-            patch("rustle_sync.__main__.Client") as mock_v6_cls,
+            patch("rustle_sync.client.Client") as mock_v6_cls,
             patch("sys.argv", [
                 "rustle_sync", "cli", "--peer", "[2001:db8::1]:36481",
                 "--key-file", str(key_file), "list",
@@ -1804,7 +1804,7 @@ class LanAndMultiSourceTests(unittest.TestCase):
         self.assertEqual(mock_resume.call_args_list[1].args[1:3], (IPv4Address("192.0.2.11"), 36482))
 
         with (
-            patch("rustle_sync.__main__.Client") as mock_cls,
+            patch("rustle_sync.client.Client") as mock_cls,
             patch("sys.argv", [
                 "rustle_sync", "cli", "--peer", f"{ADDRESS}:{PORT}", "--key-file", str(key_file),
                 "resume", "nested/demo.bin", str(out_dir), str(cache_dir),
