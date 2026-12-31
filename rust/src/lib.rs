@@ -36,6 +36,7 @@ mod local_clock;
 mod management_http;
 #[cfg(unix)]
 mod peer;
+mod process_bridge;
 #[cfg(unix)]
 mod rate;
 #[cfg(unix)]
