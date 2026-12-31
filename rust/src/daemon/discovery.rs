@@ -56,17 +56,32 @@ pub(super) struct Observation {
 }
 
 impl Observation {
-    fn observe(peers: &mut Discovered, address: PeerAddresses, ttl: Duration) {
-        let now = Instant::now();
+    // True only for a newly learned or expired route, not for an unchanged
+    // periodic refresh. An expired observation starts a fresh fallback timer.
+    fn observe(peers: &mut Discovered, address: PeerAddresses, ttl: Duration) -> bool {
+        Self::observe_at(peers, address, ttl, Instant::now())
+    }
+
+    fn observe_at(
+        peers: &mut Discovered,
+        address: PeerAddresses,
+        ttl: Duration,
+        now: Instant,
+    ) -> bool {
         if let Some(existing) = peers.get_mut(&address) {
+            let fresh = existing.expires <= now;
+            if fresh {
+                existing.first_seen = now;
+            }
             existing.expires = now + ttl;
             existing.last_seen = crate::folder::now();
+            fresh
         } else {
             if peers.len() >= 4096 {
                 peers.retain(|_, observation| observation.expires > now);
             }
             if peers.len() >= 4096 {
-                return;
+                return false;
             }
             peers.insert(
                 address,
@@ -76,6 +91,7 @@ impl Observation {
                     last_seen: crate::folder::now(),
                 },
             );
+            true
         }
     }
 }
@@ -428,17 +444,20 @@ impl Node {
         {
             udp.punch(candidate.address);
         }
-        let mut peers = self.discovered_peers.lock().unwrap();
-        Observation::observe(
-            &mut peers,
+        let share = hex::encode(share);
+        let fresh = Observation::observe(
+            &mut self.discovered_peers.lock().unwrap(),
             (
-                hex::encode(share),
+                share.clone(),
                 Some(candidate.peer),
                 candidate.address,
                 candidate.utp,
             ),
             (3 * interval).max(Duration::from_secs(10)),
         );
+        if fresh {
+            self.fresh_direct_observation(&share, candidate.address, candidate.utp);
+        }
     }
 
     pub(super) fn dht_shares(&self) -> BTreeSet<[u8; 20]> {
@@ -533,24 +552,35 @@ impl Node {
         if self.is_self_endpoint(address, Instant::now()) {
             return;
         }
+        let mut fresh = Vec::new();
         for (id, folder) in &state.folders {
-            if state.persisted.folders[id].prefs.searchdht && folder.key.share[..20] == hash {
-                Observation::observe(
+            if state.persisted.folders[id].prefs.searchdht
+                && folder.key.share[..20] == hash
+                && Observation::observe(
                     &mut peers,
                     (id.clone(), None, address, false),
                     Duration::from_secs(600),
-                );
+                )
+            {
+                fresh.push(id.clone());
             }
+        }
+        drop(peers);
+        drop(state);
+        for id in fresh {
+            self.fresh_direct_observation(&id, address, false);
         }
     }
 
     pub(super) fn observe_lan_peer(&self, share: &str, peer: PeerId, address: SocketAddr) {
-        if peer != self.peer {
-            Observation::observe(
+        let fresh = peer != self.peer
+            && Observation::observe(
                 &mut self.lan_discovered_peers.lock().unwrap(),
                 (share.to_owned(), Some(peer), address, false),
                 Duration::from_secs(60),
             );
+        if fresh {
+            self.fresh_direct_observation(share, address, false);
         }
     }
 
@@ -663,6 +693,33 @@ fn append_candidate_roster(
 #[cfg(test)]
 mod roster_tests {
     use super::*;
+
+    #[test]
+    fn only_new_or_expired_observations_restart_route_history() {
+        let mut peers = Discovered::new();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(10);
+        let key = (
+            "share".to_owned(),
+            Some([1; 20]),
+            "127.0.0.1:1234".parse().unwrap(),
+            false,
+        );
+        assert!(Observation::observe_at(&mut peers, key.clone(), ttl, now));
+        assert!(!Observation::observe_at(
+            &mut peers,
+            key.clone(),
+            ttl,
+            now + Duration::from_secs(9)
+        ));
+        assert_eq!(peers[&key].first_seen, now);
+        let after = now + Duration::from_secs(19);
+        assert!(Observation::observe_at(&mut peers, key.clone(), ttl, after));
+        assert_eq!(peers[&key].first_seen, after);
+        let mut alternate = key;
+        alternate.3 = true;
+        assert!(Observation::observe_at(&mut peers, alternate, ttl, after));
+    }
 
     #[test]
     fn self_endpoints_are_exact_canonical_bounded_and_temporary() {

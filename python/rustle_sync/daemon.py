@@ -823,6 +823,7 @@ class Node:
             now = time.monotonic()
         for folder in matching:
             should_rescan = False
+            reset_hosts = []
             with self.lock:
                 peers = self._dht_candidates(folder.config.id, now)
                 self.dht_peers[folder.config.id] = peers
@@ -835,9 +836,12 @@ class Node:
                     prev = peers.get(addr, 0.0)
                     if len(peers) < 256 or addr in peers:
                         peers[addr] = now
-                        if prev == 0.0 or now - prev >= 30:
+                        if prev == 0.0:
+                            reset_hosts.extend((addr, f"utp:{addr}"))
                             should_rescan = True
-            if self._reset_host_backoff(folder, filtered):
+            # Repeated get_peers replies for the same live observation must
+            # not cancel the connection failure backoff.
+            if self._reset_host_backoff(folder, reset_hosts):
                 should_rescan = True
             if self.utp is not None and "utp" in self.tunnel_protocols and "tcp" not in self.tunnel_protocols:
                 for addr in filtered:
@@ -937,6 +941,7 @@ class Node:
                 for peer in folder.peers.values():
                     peer.pop("retry_at", None)
                     peer.pop("failures", None)
+                    peer.pop("direct_completed_at", None)
         self.lan_reload.set()
         self.lan_wakeup.set()
         if self.tracker is not None:
@@ -1113,6 +1118,7 @@ class Node:
                 if entry and (entry.get("retry_at", 0) > 0 or entry.get("failures", 0) > 0):
                     entry.pop("retry_at", None)
                     entry.pop("failures", None)
+                    entry.pop("direct_completed_at", None)
                     cleared = True
         return cleared
 
@@ -1148,19 +1154,25 @@ class Node:
                         "direct_ok_at": 0.0,
                     }
                     reset_hosts.extend(hosts)
-                    reset_hosts.extend(f"utp:{u}" for u in utp_hosts)
+                    reset_hosts.extend(f"utp:{u}" for u in (*hosts, *utp_hosts))
                     punch_targets.extend(utp_hosts)
                     should_rescan = True
                 else:
-                    merged = tuple(dict.fromkeys((*hosts, *existing["hosts"])))
-                    merged_utp = tuple(dict.fromkeys((*utp_hosts, *existing.get("utp_hosts", ()))))
-                    if merged != existing["hosts"] or merged_utp != existing.get("utp_hosts", ()):
+                    old_hosts = existing["hosts"]
+                    old_utp = existing.get("utp_hosts", ())
+                    merged = tuple(dict.fromkeys((*hosts, *old_hosts)))
+                    merged_utp = tuple(dict.fromkeys((*utp_hosts, *old_utp)))
+                    new_hosts = set(hosts) - set(old_hosts)
+                    new_utp = (set(hosts) | set(utp_hosts)) - (set(old_hosts) | set(old_utp))
+                    if new_hosts or new_utp:
                         should_rescan = True
                     existing["hosts"] = merged
                     existing["utp_hosts"] = merged_utp
                     existing["seen"] = now
-                    reset_hosts.extend(hosts)
-                    reset_hosts.extend(f"utp:{u}" for u in utp_hosts)
+                    # Liveness refreshes and ordering changes are not new
+                    # reachability evidence. Only new routes reset retry state.
+                    reset_hosts.extend(new_hosts)
+                    reset_hosts.extend(f"utp:{u}" for u in new_utp)
                     punch_targets.extend(utp_hosts)
         if punch_targets and self.utp is not None and "utp" in self.tunnel_protocols:
             for target in dict.fromkeys(punch_targets):
@@ -1246,7 +1258,8 @@ class Node:
             with self.lock:
                 peers = self.discoveries.setdefault(folder.config.id, {})
                 now = time.monotonic()
-                previous = peers.get(address, 0)
+                previous = peers.get(address)
+                previous_id = self.discovery_peer_ids.get(folder.config.id, {}).get(address)
                 self.discoveries[folder.config.id] = {key: seen for key, seen in peers.items() if now - seen < 30}
                 if len(self.discoveries[folder.config.id]) < 128 or address in peers:
                     self.discoveries[folder.config.id][address] = now
@@ -1257,8 +1270,13 @@ class Node:
                 }
                 if address in current and peer_id is not None:
                     self.discovery_peer_ids[folder.config.id][address] = peer_id
-            cleared = self._reset_host_backoff(folder, (address,))
-            if now - previous >= 30 or cleared:
+                # Only a newly observed/reappearing address or changed known
+                # identity is grounds to reset retry history. Keep a live route's
+                # failure backoff despite repeated LAN broadcasts.
+                fresh = address in current and (previous is None or now - previous >= 30
+                                                 or (peer_id is not None and peer_id != previous_id))
+            if fresh:
+                self._reset_host_backoff(folder, (address, f"utp:{address}"))
                 self.rescan(folder.config.id)
 
     def folder_peer_statuses(self, folder):
@@ -1373,6 +1391,20 @@ class Node:
         scaled = self.direct_upgrade_interval * (2 ** min(max(failures, 0), 5))
         return min(scaled, max(300.0, self.direct_upgrade_interval))
 
+    def _direct_retry_due(self, previous, relayed):
+        # Relay is a separate route, not evidence that this endpoint recovered.
+        # Never shorten its failure deadline when a relay becomes available.
+        due = previous.get("retry_at", 0)
+        if relayed and previous.get("failures", 0) and "direct_completed_at" in previous:
+            due = max(due, previous["direct_completed_at"]
+                      + self._direct_upgrade_delay(previous["failures"]))
+        return due
+
+    def _direct_failure_state(self, previous, error, now):
+        count = min(9, previous.get("failures", 0) + 1)
+        return {**previous, "online": False, "error": error, "failures": count,
+                "retry_at": now + min(300, 2 ** count), "direct_completed_at": now}
+
     def sync_folder(self, folder, *, scan=True):
         advanced = isinstance(folder.key, AdvancedKey)
         if advanced and (folder.key.revoked or not folder.key.active(folder.key.user)):
@@ -1401,6 +1433,7 @@ class Node:
             if not config.path or config.paused or self.paused or self.stopping.is_set():
                 return
         with self.lock:
+            network_generation = self.network_reloads
             addresses = dict.fromkeys(config.hosts if config.usehosts else ())
             now = time.monotonic()
             lan_peer_ids = {}
@@ -1452,20 +1485,19 @@ class Node:
                         if prior.get("id") == pid_hex and prior.get("online") and prior.get("transport") == "utp":
                             preferred_utp.add(pid_hex)
                             break
-            has_relayed_peer = any(
-                peer.get("online") and peer.get("transport") == "relay"
-                for peer in folder.peers.values()
-            )
+            relayed_peer_ids = {
+                peer["id"] for peer in folder.peers.values()
+                if peer.get("id") and peer.get("online") and peer.get("transport") == "relay"
+            }
+            has_relayed_peer = bool(relayed_peer_ids)
             if allow_tcp:
                 for host in addresses:
                     if host_owner.get(host) in preferred_utp:
                         continue
                     previous = folder.peers.get(host, {})
-                    retry_at = previous.get("retry_at", 0)
-                    upgrade_delay = self._direct_upgrade_delay(previous.get("failures", 0))
-                    if has_relayed_peer and upgrade_delay > 0 and retry_at > now + upgrade_delay:
-                        retry_at = now + upgrade_delay
-                        previous["retry_at"] = retry_at
+                    retry_at = self._direct_retry_due(
+                        previous, (host_owner.get(host) or previous.get("id")) in relayed_peer_ids,
+                    )
                     if retry_at <= now:
                         if not has_relayed_peer and folder.idle_contact_waiting(host, now) and previous.get("id"):
                             idle_direct.add(previous["id"])
@@ -1507,6 +1539,7 @@ class Node:
                 # A direct session can authenticate while this candidate is
                 # queued (including an independently configured known host).
                 if live_direct(host_owner.get(host)):
+                    self.diagnostics.count_direct("skipped")
                     return True, "", host_owner[host]
                 # The worker may have snapshotted this address before a
                 # Tracker observation pruned it. Recheck at the dial boundary
@@ -1514,6 +1547,7 @@ class Node:
                 if host in dht_only:
                     with self.lock:
                         if self._is_self_endpoint(host):
+                            self.diagnostics.count_direct("skipped")
                             return False, "", None
 
                 authenticated = None
@@ -1545,22 +1579,21 @@ class Node:
                             if not outgoing_direct[authenticated]:
                                 del outgoing_direct[authenticated]
             except TransferInterrupted:
+                self.diagnostics.count_direct("failures")
                 return False, None, None
             except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
                 if isinstance(exc, LocalPeerError):
                     self._record_self_endpoint(exc.endpoint)
                     if host in dht_only:
+                        self.diagnostics.count_direct("failures")
                         return False, "", None
                 err = str(exc) or type(exc).__name__
-                count = previous.get("failures", 0) + 1
-                backoff = min(300, 2 ** min(count, 9))
-                upgrade_delay = self._direct_upgrade_delay(count)
-                if has_relayed_peer and upgrade_delay > 0:
-                    backoff = min(backoff, upgrade_delay)
+                completed = time.monotonic()
                 with folder.lock:
-                    folder.finish_contact(host, False, revision, time.monotonic())
-                    folder.peers[host] = {**previous, "online": False, "error": err, "failures": count,
-                                          "retry_at": time.monotonic() + backoff}
+                    folder.finish_contact(host, False, revision, completed)
+                    if self.network_reloads == network_generation:
+                        folder.peers[host] = self._direct_failure_state(previous, err, completed)
+                self.diagnostics.count_direct("failures")
                 log.debug("Peer %s: %s", host, err)
                 candidate = lan_peer_ids.get(host)
                 known = previous.get("id") or host_owner.get(host)
@@ -1572,6 +1605,7 @@ class Node:
                 folder.set_peer_endpoint(host, {"id": peer, "online": True, "lastseen": int(time.time()),
                                                 "transport": "tcp"})
                 folder.last_sync = int(time.time())
+            self.diagnostics.count_direct("reconciled")
             self._retire_relayed_peer(folder, peer, direct_host=host)
             return True, "", peer
 
@@ -1610,7 +1644,8 @@ class Node:
         work = [(owner, hosts) for (owner, _), hosts in groups.items()]
         if self.max_parallel_peers > 1 and len(work) > 1:
             with ThreadPoolExecutor(max_workers=min(self.max_parallel_peers, len(work)),
-                                    thread_name_prefix="rustle-sync-peer-sync") as pool:
+                                    thread_name_prefix="rustle-sync-peer-sync",
+                                    initializer=self.diagnostics.count_outbound_worker) as pool:
                 results = [pool.submit(sync_group, owner, hosts) for owner, hosts in work]
                 results = [future.result() for future in results]
         else:
@@ -1687,11 +1722,9 @@ class Node:
                         direct_peer_ids.add(previous["id"])
                         connected = True
                         continue
-                    retry_at = previous.get("retry_at", 0)
-                    upgrade_delay = self._direct_upgrade_delay(previous.get("failures", 0))
-                    if has_relayed_peer and upgrade_delay > 0 and retry_at > now + upgrade_delay:
-                        retry_at = now + upgrade_delay
-                        previous["retry_at"] = retry_at
+                    retry_at = self._direct_retry_due(
+                        previous, (owner_pid or previous.get("id")) in relayed_peer_ids,
+                    )
                 if retry_at > now:
                     continue
                 try:
@@ -1701,6 +1734,7 @@ class Node:
                     if target in dht_only and target not in utp_owner:
                         with self.lock:
                             if self._is_self_endpoint(target):
+                                self.diagnostics.count_direct("skipped")
                                 continue
                     utp_sock = self.utp.connect(u_host, u_port, timeout=3.0)
                     try:
@@ -1723,24 +1757,23 @@ class Node:
                         **self._tunnel_compression_kwargs(),
                     )
                 except TransferInterrupted:
+                    self.diagnostics.count_direct("failures")
                     break
                 except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
                     if isinstance(exc, LocalPeerError):
                         self._record_self_endpoint(exc.endpoint)
                         if target in dht_only:
+                            self.diagnostics.count_direct("failures")
                             continue
                     err = str(exc) or type(exc).__name__
-                    count = previous.get("failures", 0) + 1
-                    backoff = min(300, 2 ** min(count, 9))
-                    upgrade_delay = self._direct_upgrade_delay(count)
-                    if has_relayed_peer and upgrade_delay > 0:
-                        backoff = min(backoff, upgrade_delay)
+                    completed = time.monotonic()
                     with folder.lock:
-                        folder.finish_contact(utp_key, False, revision, time.monotonic())
-                        folder.peers[utp_key] = {
-                            **previous, "online": False, "error": err, "failures": count,
-                            "retry_at": time.monotonic() + backoff, "transport": "utp",
-                        }
+                        folder.finish_contact(utp_key, False, revision, completed)
+                        if self.network_reloads == network_generation:
+                            folder.peers[utp_key] = {
+                                **self._direct_failure_state(previous, err, completed), "transport": "utp",
+                            }
+                    self.diagnostics.count_direct("failures")
                     log.debug("uTP peer %s: %s", target, err)
                     known = previous.get("id") or utp_owner.get(target)
                     candidate = bytes.fromhex(known) if known else None
@@ -1753,6 +1786,7 @@ class Node:
                         "id": peer, "online": True, "lastseen": int(time.time()), "transport": "utp",
                     })
                     folder.last_sync = int(time.time())
+                self.diagnostics.count_direct("reconciled")
                 self._retire_relayed_peer(folder, peer, direct_host=utp_key)
                 direct_peer_ids.add(peer)
                 connected = True
@@ -1806,9 +1840,12 @@ class Node:
                     revision = folder.sync_revision
                     if folder.idle_contact_waiting(relay_key, now) and previous.get("id"):
                         connected = True
+                        self.diagnostics.count_relay(False)
                         continue
                 if previous.get("retry_at", 0) > now:
+                    self.diagnostics.count_relay(False)
                     continue
+                self.diagnostics.count_relay(True)
                 try:
                     relayed_sock, relay_ep = self.relay_pool.connect(pid_bytes, timeout=10.0)
                     r_host, r_port = parse_host_port(relay_ep.key)
