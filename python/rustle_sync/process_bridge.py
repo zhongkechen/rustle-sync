@@ -48,7 +48,9 @@ def process_bridge(argv):
     # Windows select() accepts sockets, but not child stdio pipe handles.
     # Use the same socket-backed deadline behavior as ordinary transports.
     local, outgoing = socket.socketpair()
-    with local, outgoing, outgoing.dup() as incoming:
+    # Retain a separate control handle to the worker endpoint. Workers may
+    # close their own duplicates independently, including on early child EOF.
+    with local, outgoing, outgoing.dup() as incoming, outgoing.dup() as control:
         child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         workers = []
         try:
@@ -62,9 +64,13 @@ def process_bridge(argv):
             yield local
         finally:
             _shutdown(local, socket.SHUT_RDWR)
-            # Closing the socket wakes blocked socket I/O; terminating the
-            # direct child wakes its pipe I/O before the forwarding threads
-            # are joined. Do not wait indefinitely on inherited pipe handles.
+            # Shut down the worker endpoint itself as well as the application
+            # endpoint. Do not rely on a peer-side shutdown to interrupt a
+            # recv/send already blocked on a duplicated socket (notably on
+            # macOS). The control handle stays open until the workers join.
+            _shutdown(control, socket.SHUT_RDWR)
+            # Terminating the direct child wakes its pipe I/O before the
+            # forwarding threads join. Inherited pipe handles stay bounded.
             deadline = time.monotonic() + _CLEANUP_TIMEOUT
             if child.poll() is None:
                 with suppress(ProcessLookupError):

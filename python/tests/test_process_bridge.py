@@ -86,6 +86,30 @@ while True:
         self.assertTrue(children[0].stdin.closed)
         self.assertTrue(children[0].stdout.closed)
 
+    def test_cancellation_wakes_worker_endpoint_directly(self):
+        # Model a peer-side shutdown that does not wake a recv already
+        # blocked on the worker side (the suspected macOS cleanup race). All
+        # socket and subprocess I/O remain real; suppress only the application's
+        # shutdown call until cleanup has joined both workers.
+        real_pair = socket.socketpair
+        real_shutdown = bridge._shutdown
+        local = []
+
+        def capture_pair(*args, **kwargs):
+            pair = real_pair(*args, **kwargs)
+            local.append(pair[0])
+            return pair
+
+        def shutdown(sock, direction):
+            if sock is not local[0]:
+                real_shutdown(sock, direction)
+
+        with patch.object(bridge.socket, "socketpair", side_effect=capture_pair), \
+             patch.object(bridge, "_shutdown", side_effect=shutdown):
+            with bridge.process_bridge([sys.executable, "-c", "raise SystemExit(23)"]) as sock:
+                sock.settimeout(5)
+                self.assertEqual(sock.recv(1), b"")
+
     def test_missing_child_fails(self):
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaises(FileNotFoundError):
