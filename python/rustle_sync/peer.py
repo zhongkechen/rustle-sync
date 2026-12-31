@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 from ipaddress import ip_address
 import logging
 from pathlib import Path
-import select
 import socket
 import ssl
 from tempfile import TemporaryDirectory
@@ -40,6 +39,7 @@ from .protocol import (
 )
 from .publish import V2, V3, V2Upload, v3_reply
 from .resume import download_v2, download_v2_bytes
+from .socket_wait import wait_readable
 from .tree import Tree, is_sync_path, newer
 
 log = logging.getLogger(__name__)
@@ -977,7 +977,7 @@ def wait_for_availability_pull(session):
     deadline = time.monotonic() + 2.0
     while (remaining := min(hard, deadline) - time.monotonic()) > 0:
         tunnel.flush_compressed()
-        if not tunnel.has_buffered_rx() and not socket_io(select.select, [tunnel.wire.sock], [], [], remaining)[0]:
+        if not tunnel.has_buffered_rx() and not socket_io(wait_readable, tunnel.wire.sock, remaining):
             return
         try:
             session.receive(deadline=hard, yield_heartbeat=True)
@@ -1001,7 +1001,7 @@ def serve_offered(session, pending, *, hard_deadline=None):
             continue
         wait = min(idle_deadline, hard_deadline) - time.monotonic()
         tunnel.flush_compressed()
-        if not tunnel.has_buffered_rx() and (wait <= 0 or not socket_io(select.select, [tunnel.wire.sock], [], [], wait)[0]):
+        if not tunnel.has_buffered_rx() and (wait <= 0 or not socket_io(wait_readable, tunnel.wire.sock, wait)):
             break
         before_served = len(session.served)
         session.receive(deadline=hard_deadline)
@@ -1193,7 +1193,7 @@ def accept_peer(
                     streak = min(2, streak + 1) if idle and after == revision else 0
                     observed = after
                     next_poll = time.monotonic() + idle_poll_seconds(streak)
-                elif session.tunnel.has_buffered_rx() or socket_io(select.select, [connection], [], [], min(delay, 0.5))[0]:
+                elif session.tunnel.has_buffered_rx() or socket_io(wait_readable, connection, min(delay, 0.5)):
                     # A complete heartbeat is an idle event, not a reason
                     # to wait for another frame past the reconciliation poll.
                     session.receive(yield_heartbeat=True)

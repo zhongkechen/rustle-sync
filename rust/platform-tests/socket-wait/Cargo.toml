@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "rustle-socket-wait-platform-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[target.'cfg(windows)'.dependencies]
+socket2 = { version = "0.6.7", features = ["all"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event", "net"] }

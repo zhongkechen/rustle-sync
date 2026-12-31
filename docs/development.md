@@ -196,6 +196,38 @@ and network changes. Once the normal Rust suite runs
 on Windows, these tests can be run there directly.
 
 
+### Windows connected-socket waits
+
+Both implementations use bounded connected-socket waits and status-only
+Relay ownership probes. The Windows implementation uses Winsock
+`WSAPoll` rather than POSIX descriptors. Readiness includes terminal
+events: the owning reader still distinguishes data, half-close and reset
+with normal I/O. A Relay registration status check neither reads a record
+nor changes shared socket mode/timeouts, and an inconclusive probe cannot
+authorize replacing a live registration. Rust's uTP bridge additionally
+uses a one-byte MSG_PEEK on its *already nonblocking*, single-reader
+endpoint so pending data at a closed congestion window is not mistaken
+for FIN. Standard Rust TLS handshake waits use one monotonic deadline;
+incoming waits observe pause/shutdown cancellation at least every 250 ms
+while idle.
+
+The [native socket-wait checks](../.github/workflows/windows-socket-wait.yml)
+exercise the production modules on real sockets: deadline, cancellation,
+unread data, abortive close, half-close, repeated connect/disconnect and
+two-way 2 MiB payloads with constrained buffers and slow reads. On native
+Windows run:
+
+```powershell
+cargo test --locked --manifest-path rust/platform-tests/socket-wait/Cargo.toml --target x86_64-pc-windows-msvc
+python -m unittest discover -s python/tests -p test_socket_wait.py -v
+```
+
+These checks do not launch Windows daemons or Hub. Keep #558 open until
+both installed backends and Hub pass the shared TCP, uTP, Tracker and
+forced Relay tests, including verified actual transport, stalled peer
+shutdown and resource cleanup. The protected Docker child-pipe path and
+listener binding/advertised port policy are separate issues.
+
 ### Direct CLI Docker process bridge foundation
 
 The Rust direct CLI's `--docker-network` relay now connects its Docker child

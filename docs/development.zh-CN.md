@@ -159,6 +159,29 @@ UDP 测试在同一通配监听套接字上使用真实的 IPv4、IPv6 回环数
 正常 Rust 测试集可在 Windows 运行后，即可直接通过该测试集执行这些用例。
 
 
+### Windows 已连接套接字等待
+
+两个实现均使用有截止时间的套接字等待，以及仅查询状态的 Relay 注册归属检查。
+Windows 后端使用 Winsock `WSAPoll`，而非 POSIX 文件描述符。就绪信号包括终止事件：
+实际拥有套接字的读取方仍通过正常 I/O 区分数据、半关闭和连接重置。Relay 注册查询
+不读取记录，也不改变共享套接字的模式或超时；不确定的查询结果不得作为替换仍在线
+注册的依据。Rust 的 uTP 桥接端在*已设为非阻塞*的单读取方端点上使用单字节
+MSG_PEEK，以免在拥塞窗口关闭时误将待发送数据判断为 FIN。Rust 标准 TLS 握手的
+等待使用统一的单调时钟截止时间；入站握手在空闲期间每隔至多 250 毫秒检查暂停或停止。
+
+[原生套接字等待检查](../.github/workflows/windows-socket-wait.yml)使用真实套接字
+测试生产模块，覆盖截止时间、取消、未读数据、异常关闭、半关闭、反复连接/断开，
+以及受限缓冲区和慢速读取下的双向 2 MiB 数据传输。在原生 Windows 运行：
+
+```powershell
+cargo test --locked --manifest-path rust/platform-tests/socket-wait/Cargo.toml --target x86_64-pc-windows-msvc
+python -m unittest discover -s python/tests -p test_socket_wait.py -v
+```
+
+以上检查不会启动 Windows 守护进程或 Hub。#558 仍需两个已安装的后端及 Hub 通过
+共享 TCP、uTP、Tracker 和强制 Relay 测试（包含实际传输路径验证、停滞对端下的
+停止与资源清理）。Docker 子进程管道和监听端口绑定/公布策略由其他问题跟踪。
+
 ### Direct CLI Docker 进程桥接基础
 
 Rust Direct CLI 的 `--docker-network` 中继通过同一私有字节流抽象连接 Docker
