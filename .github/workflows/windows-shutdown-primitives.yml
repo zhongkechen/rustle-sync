@@ -15,6 +15,8 @@ on:
       - 'rust/src/daemon/windows_shutdown.rs'
       - 'packaging/windows/launcher_lifecycle.rs'
       - 'packaging/windows/launcher_probe.rs'
+      - 'packaging/windows/webui_access.rs'
+      - 'packaging/windows/webui_acl.rs'
   workflow_dispatch:
 
 permissions:
@@ -58,3 +60,14 @@ jobs:
           rustc --edition 2021 --target=x86_64-pc-windows-msvc --test packaging/windows/launcher_lifecycle.rs -o $test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $test --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Independently inspect the generated ACL with Windows' managed API.
+          $file = Join-Path $root 'private-webui\other-profile\webui.json'
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl = Get-Acl -LiteralPath $file
+          $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+          if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid -or
+              $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid -or $rules[0].IsInherited -or
+              $rules[0].AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) {
+              throw 'Generated Web UI configuration ACL is not private'
+          }
