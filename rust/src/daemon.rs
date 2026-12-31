@@ -3223,23 +3223,9 @@ pub fn serve(options: Options) -> Result<()> {
             Err(_) => format!("{host}:{port}"),
         }
     });
-    let peer = if config.enable_ipv6.unwrap_or(true) {
-        if let Ok(SocketAddr::V4(ip)) = address.parse::<SocketAddr>() {
-            if ip.ip().is_unspecified() {
-                bind_tcp_listener(SocketAddr::from((Ipv6Addr::UNSPECIFIED, ip.port())))
-                    .or_else(|_| TcpListener::bind(&address))
-            } else {
-                TcpListener::bind(&address)
-            }
-        } else if let Ok(addr) = address.parse::<SocketAddr>() {
-            bind_tcp_listener(addr)
-        } else {
-            TcpListener::bind(&address)
-        }
-    } else {
-        TcpListener::bind(&address)
-    }
-    .with_context(|| format!("cannot bind peer listener at {address}"))?;
+    let enable_ipv6 = config.enable_ipv6.unwrap_or(true);
+    let peer = crate::tcp_listener::bind_peer(&address, enable_ipv6)
+        .with_context(|| format!("cannot bind peer listener at {address}"))?;
     let web = config.webui.clone().unwrap_or_default();
     let address = options
         .http
@@ -3255,7 +3241,8 @@ pub fn serve(options: Options) -> Result<()> {
         address.ip().is_loopback() || auth.configured(),
         "a non-loopback HTTP listener requires credentials"
     );
-    let listener = TcpListener::bind(address).context("cannot bind management listener")?;
+    let listener =
+        crate::tcp_listener::bind_tcp(address, false).context("cannot bind management listener")?;
     let tls = if auth.config.force_https {
         let certificate = fs::read(
             auth.config
@@ -3283,14 +3270,17 @@ pub fn serve(options: Options) -> Result<()> {
     let rescan = rescan_interval(options.interval, config.folder_rescan_interval)?;
     let sync = sync_interval(rescan);
     let dht_interval = dht_refresh_interval(config.dht_refresh_interval)?;
+    // Keep explicit IPv6-only peer socket selection consistent on Windows.
+    // Unix retains the existing UDP wildcard behavior.
+    let dual_wildcard_udp = !cfg!(windows) || enable_ipv6;
     let utp = if config.enable_utp.unwrap_or(true)
         && (Protocols::allows(config.tunnel_protocols.as_ref(), "utp")
             || Protocols::allows(config.tracker_protocols.as_ref(), "utp"))
     {
-        Some(
-            utp::Endpoint::bind(peer_endpoint)
-                .or_else(|_| utp::Endpoint::bind(SocketAddr::new(peer_endpoint.ip(), 0)))?,
-        )
+        Some(crate::udp_listener::bind_peer_udp(
+            peer_endpoint,
+            |address| utp::Endpoint::bind_with_policy(address, dual_wildcard_udp),
+        )?)
     } else {
         None
     };
@@ -3306,11 +3296,10 @@ pub fn serve(options: Options) -> Result<()> {
     );
     let dht_bootstrap = crate::dht::expand_bootstrap_nodes(dht_bootstrap);
     // Compare with the actual uTP binding, which can differ from the TCP port.
-    let shared_udp = match (&utp, config.dht_port) {
-        (Some(endpoint), Some(port)) => endpoint.address()?.port() == port,
-        (Some(_), None) => true,
-        (None, _) => false,
-    };
+    let shared_udp = crate::udp_listener::dht_uses_peer_socket(
+        utp.as_ref().map(|endpoint| endpoint.port()),
+        config.dht_port,
+    );
     // Hold a connection under the volume lock for the daemon lifetime.
     // Otherwise short-lived worker connections checkpoint the WAL on every
     // last close, turning small-file commits back into synchronous rewrites.
@@ -3324,10 +3313,11 @@ pub fn serve(options: Options) -> Result<()> {
         );
         let socket = match utp.as_ref().filter(|_| shared_udp) {
             Some(endpoint) => endpoint.socket()?,
-            None => utp::bind_udp(SocketAddr::new(
-                peer_endpoint.ip(),
-                config.dht_port.unwrap_or(0),
-            ))?,
+            None => {
+                let mut address = peer_endpoint;
+                address.set_port(config.dht_port.unwrap_or(0));
+                crate::udp_listener::bind_udp_with_policy(address, dual_wildcard_udp)?
+            }
         };
         Some(
             Dht::new(
@@ -3598,25 +3588,6 @@ pub fn serve(options: Options) -> Result<()> {
         let _ = mapping.join();
     }
     result
-}
-
-fn bind_tcp_listener(address: SocketAddr) -> io::Result<TcpListener> {
-    if let SocketAddr::V6(v6) = address {
-        if v6.ip().is_unspecified() {
-            let fd = rustix::net::socket(
-                rustix::net::AddressFamily::INET6,
-                rustix::net::SocketType::STREAM,
-                None,
-            )?;
-            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
-            let _ = rustix::net::sockopt::set_socket_reuseaddr(&fd, true);
-            let _ = rustix::net::sockopt::set_ipv6_v6only(&fd, false);
-            rustix::net::bind(&fd, &address)?;
-            rustix::net::listen(&fd, 128)?;
-            return Ok(TcpListener::from(fd));
-        }
-    }
-    TcpListener::bind(address)
 }
 
 fn route_snapshot() -> Option<Vec<u8>> {

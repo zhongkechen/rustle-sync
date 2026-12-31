@@ -14,6 +14,7 @@ import struct
 from threading import Event, Lock, RLock, Thread
 import time
 
+from .socket_binding import bind_tcp_server
 from .hub_io import BoundedTCPServer, ConnectionBudget, Output, keepalive, records
 from .tracker import ServiceEndpoint, normalize_endpoints, parse_host_port, relay_selection_key, select_endpoint
 
@@ -671,10 +672,7 @@ class RelayServer(BoundedTCPServer):
         super().__init__(server_address, _RelayServerHandler)
 
     def server_bind(self):
-        if self.address_family == socket.AF_INET6 and self.server_address[0] in ("::", ""):
-            with suppress(OSError):
-                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        super().server_bind()
+        bind_tcp_server(self, dual_wildcard=True)
 
     @property
     def port(self):

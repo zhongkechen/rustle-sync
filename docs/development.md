@@ -128,7 +128,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 The Python tests don't require a third-party sync client. Check the results for platform-specific tests that were skipped.
 
-### Windows transport bridge and UDP socket foundation
+### Windows transport bridge and listener foundation
 
 The internal Rust uTP and Relay byte streams use a common bridge abstraction.
 Unix keeps its anonymous socket pair. Windows uses a temporary listener bound
@@ -140,14 +140,34 @@ pair. This does not change remote peer addresses or select TCP as the remote
 transport. The Python implementation already uses the portable
 `socket.socketpair()` interface; no wire change is needed.
 
-The Windows uTP/DHT listener creates its own exclusive UDP socket, explicitly
-clearing `IPV6_V6ONLY` for an unspecified IPv6 address before binding. Failure
-to enable dual-stack operation is returned as an error instead of silently
-yielding an IPv6-only listener. Explicit addresses stay in their original
-family. The existing Unix bind and IPv4-mapped peer-address conversion remain
-unchanged. DHT and uTP can clone the same listener handle. LAN multicast
-sockets keep their separate reuse policy. The uTP closed-window EOF probe
-also uses the platform bridge without consuming any pending bytes.
+Windows uses ordinary exclusive TCP and UDP sockets for peer and Hub listeners
+in both implementations. Neither a competing ordinary bind nor WinSock
+`SO_REUSEADDR` can take over an occupied listener. An explicitly requested
+dual-stack IPv6 wildcard clears `IPV6_V6ONLY` before binding, and failure to
+enable it is returned as an error. Explicit addresses stay in their address
+family; a peer IPv4 wildcard with IPv6 enabled can try the dual-stack address
+and fall back to the original IPv4 wildcard. On Windows a peer IPv6 wildcard
+with IPv6 disabled requests IPv6-only TCP and UDP. Unix keeps its existing
+listener options and LAN multicast/broadcast sockets retain their separate
+reuse policy. A peer can use TCP and UDP on the same numeric port. An
+occupied uTP UDP port falls back to an automatically allocated port in the
+same family, while Tracker TCP and UDP must reserve the same actual port on
+Windows before publication (no independently advertised UDP fallback).
+DHT and uTP share the same actual socket when `dht_port` is omitted or equals
+the actual uTP port; explicit zero and any different available port use an
+independent socket. The uTP closed-window EOF probe uses the platform bridge
+without consuming pending bytes.
+
+On a port conflict, inspect the actual owning process, address family and
+TCP versus UDP binding (on Windows, for example, `Get-NetTCPConnection` and
+`Get-NetUDPEndpoint` with `LocalPort`; do not stop a process you do not own).
+A dual-stack wildcard reserves both families; two family-specific sockets
+may coexist on the same numeric port. Check startup messages and
+`/sync.conf` rather than assuming the configured or requested zero port is
+what was bound. Existing daemon-level failure policies differ for an
+unavailable dedicated DHT port or failure of both uTP binds (Rust errors,
+Python logs the unavailable listener); completing coordinated native
+startup/shutdown and matching failure policy is still part of #557.
 
 Until the full Windows backend builds and runs, the **same production Rust
 modules and unit tests** can be compiled and executed on native Windows using
@@ -155,6 +175,7 @@ the temporary standalone manifest:
 
 ```powershell
 cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --target x86_64-pc-windows-msvc
+python -m unittest discover -s python/tests -p test_socket_binding.py -v
 ```
 
 The [Windows transport bridge check](../.github/workflows/windows-bridge.yml)
@@ -163,10 +184,15 @@ deadline, nonblocking reads, large transfer and half-close. The UDP tests use
 real IPv4 and IPv6 loopback datagrams in both directions on a single wildcard
 socket, check the unchanged source port through cloned handles, and test
 explicit-family binding; there is no alternate listener or skipped family.
-The check neither runs a
-Windows daemon nor demonstrates Windows peer connectivity. Keep issue #116
-open for native daemon integration, socket and interface/route discovery,
-network changes and full cross-platform E2E. Once the normal Rust suite runs
+The TCP and UDP binding tests in both languages exercise same-port
+cross-family conflict, family-specific coexistence, real loopback
+payloads, UDP fallback/shared/dedicated port selection and release/rebind
+of listeners without active connections. Rust also checks combined Tracker
+allocation failure releases its TCP socket. These are production module
+tests, not a running Windows daemon or installed Hub; keep #557 and #116
+open for actual installed-client/Hub E2E, active connection shutdown/rebind,
+advertisement and failure-policy acceptance, interface/route discovery
+and network changes. Once the normal Rust suite runs
 on Windows, these tests can be run there directly.
 
 

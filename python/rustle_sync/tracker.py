@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv6Address, ip_address
 import json
 import logging
+import os
 from pathlib import Path
 import select
 import socket
@@ -18,6 +19,7 @@ import time
 import urllib.request
 from weakref import ReferenceType, ref
 
+from .socket_binding import bind_tcp_server
 from . import __version__
 from .codec import decode, encode, pack, sha, uint
 from .hub_io import BoundedTCPServer, ConnectionBudget, Output, keepalive, records
@@ -810,13 +812,16 @@ class TrackerServer(BoundedTCPServer):
                     enable_ipv6=self.address_family == socket.AF_INET6,
                 )
             except OSError as exc:
+                if os.name == "nt":
+                    # The advertised Tracker endpoint has no separate UDP
+                    # port. Refuse partial ownership before Hub publication.
+                    log.warning("Tracker uTP listener unavailable on port %d: %s", self.port, exc)
+                    self.server_close()
+                    raise
                 log.debug("Tracker uTP listener unavailable on port %d: %s", self.port, exc)
 
     def server_bind(self):
-        if self.address_family == socket.AF_INET6 and self.server_address[0] in ("::", ""):
-            with suppress(OSError):
-                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        super().server_bind()
+        bind_tcp_server(self, dual_wildcard=True)
 
     def serve_stream(self, sock: socket.socket, remote_ip: str, remote_port: int, *, transport: str = "tcp") -> None:
         sock.settimeout(self.client_timeout)
