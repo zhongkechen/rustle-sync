@@ -5,8 +5,11 @@
 from contextlib import closing
 from hashlib import shake_256
 import os
+from pathlib import Path
 import sqlite3
+import time
 
+from disk_contract import data, decode
 from fixtures import DaemonTestCase
 from http_helpers import wait_until
 from profiles import requires_version
@@ -16,6 +19,196 @@ from xattr_helpers import getxattr, listxattr, removexattr, setxattr
 
 
 class SyncWorkflowTests(DaemonTestCase):
+    @requires_version("v2", feature="sync")
+    def test_selective_read_only_seed_serves_later_selection(self):
+        owner = self.start_node("seed-owner", command=self.peer_command)
+        seed = self.start_node("selective-seed")
+        receiver = self.start_node("selective-receiver")
+        created = owner.add("ab")
+        name, payload = "live.txt", b"read-only selective peer payload"
+        write(owner, name, payload)
+
+        def join(node):
+            item = node.http("POST", "folders", {
+                "path": str(node.share), "secret": created["read_key"],
+                "selectivesync": True, "searchlan": False, "searchdht": False,
+                "usetracker": False, "relay": False,
+            })
+            fid = item["id"]
+            node.connect(fid, owner)
+            route = f"folders/{fid}"
+            def row():
+                return next((r for r in node.http("GET", route + "/files")["files"]
+                             if r["path"] == name), None)
+            wait_for("read-only selective metadata", 20, row)
+            self.assertFalse((node.share / name).exists())
+            return fid, route, row
+
+        seed_id, seed_route, seed_row = join(seed)
+        receive_id, receive_route, receive_row = join(receiver)
+        seed.http("PATCH", f"{seed_route}/files/{seed_row()['id']}", {"download": True})
+        wait_for("seed has selected file", 20, lambda: (
+            (seed.share / name).is_file() and (seed.share / name).read_bytes() == payload))
+        owner.stop()
+        for node, route in [(seed, seed_route), (receiver, receive_route)]:
+            for host in node.http("GET", f"{route}/knownhosts")["knownhosts"]:
+                node.http("DELETE", f"{route}/knownhosts/{host['id']}")
+
+        # Only the read-only seed can advertise the file now. Receiver
+        # declines unsolicited data until its explicit selection.
+        baseline = seed.http("GET", "client/session")["completed_tunnels"]
+        seed.connect(seed_id, receiver)
+        receiver_peer = receiver.http("GET", "client")["peerid"]
+        wait_for("authenticated selective peer observed by seed", 20, lambda: any(
+            p["id"] == receiver_peer and p["online"]
+            for p in seed.http("GET", f"{seed_route}/peers")["peers"]))
+        wait_for("repeat sessions have settled with an unselected file", 25, lambda: (
+            seed.http("GET", "client/session")["completed_tunnels"] >= baseline + 3))
+        self.assertEqual(receive_row()["progress"], 0)
+        self.assertFalse((receiver.share / name).exists())
+        # Receiver has no known host for the seed and cannot dial it. Its
+        # changed selection must be served on the seed's next inbound tunnel.
+        self.assertFalse(receiver.http("GET", f"{receive_route}/knownhosts")["knownhosts"])
+        receiver.http("PATCH", f"{receive_route}/files/{receive_row()['id']}", {"download": True})
+        wait_for("later selection pulls from read-only seed with owner offline", 20, lambda: (
+            (receiver.share / name).is_file() and (receiver.share / name).read_bytes() == payload))
+        self.assertEqual((seed.share / name).read_bytes(), payload)
+
+    @requires_version("v2", feature="sync")
+    def test_offline_conflict_target_wins(self):
+        self.check_offline_edit_conflict(target_wins=True)
+
+    @requires_version("v2", feature="sync")
+    def test_offline_conflict_target_loses(self):
+        self.check_offline_edit_conflict(target_wins=False)
+
+    def check_offline_edit_conflict(self, *, target_wins):
+        target = self.start_node("offline-target")
+        peer = self.start_node("offline-peer", command=self.peer_command)
+        owner = peer.add("ab")
+        fid = target.add("ab", owner["key"])["id"]
+        route = f"folders/{fid}"
+        name = "conflict.txt"
+        common = b"common predecessor"
+        target_edit = b"independent target edit"
+        peer_edit = b"independent peer edit, different length"
+        winner = target_edit if target_wins else peer_edit
+        target.http("PATCH", route + "/prefs", {"deletetotrash": True})
+        target.connect(fid, peer)
+
+        def has_bytes(node, payload):
+            path = node.share / name
+            return path.is_file() and path.read_bytes() == payload
+
+        def target_version():
+            rows = data(target, "SELECT entry FROM files WHERE folder=? AND path=?",
+                        (fid, name.encode()))
+            return decode(rows[0][0]) if rows else None
+
+        def observed(node, node_route, payload):
+            if not has_bytes(node, payload):
+                return False
+            return any(row["path"] == name and row["size"] == len(payload)
+                       and row["progress"] == 100
+                       for row in node.http("GET", node_route + "/files")["files"])
+
+        write(peer, name, common)
+        wait_for("common predecessor committed on target", 20,
+                 lambda: observed(target, route, common) and target_version() is not None)
+        baseline = target_version()
+        self.assertEqual(baseline[b"main"][b"state"], 1)
+        self.assertEqual(baseline[b"main"][b"size"], len(common))
+        self.assertEqual(target.http("GET", route + "/archive")["versions"], [])
+
+        # Stop both processes. Restart only one at a time, so both edits
+        # demonstrably descend from the common earlier version, not each other.
+        target.stop()
+        peer.stop()
+        ordered = ((peer, peer_edit), (target, target_edit)) if target_wins else (
+            (target, target_edit), (peer, peer_edit))
+        local = None
+        boundary = baseline[b"main"][b"time"]
+        for node, payload in ordered:
+            node.start(10)
+            self.assertTrue(has_bytes(node, common))
+            # Different owners compare signed logical seconds first. Wait past
+            # the previous publication's upper bound, not a guessed sleep.
+            wait_for("clock beyond previous signed version", 5, lambda: int(time.time()) > boundary)
+            write(node, name, payload)
+            if node is target:
+                target.http("POST", route + "/rescan")
+                wait_for("offline target edit indexed locally", 20,
+                         lambda: observed(target, route, payload))
+                local = target_version()
+                self.assertIsNotNone(local)
+                self.assertNotEqual(local[b"sig"], baseline[b"sig"])
+                self.assertEqual(local[b"main"][b"size"], len(payload))
+                self.assertGreater(local[b"main"][b"time"], boundary)
+            else:
+                # The assisting peer exposes no per-file state query. A
+                # disposable read-only witness receives the independently
+                # published bytes while the tested target is still stopped.
+                peer.control("share_rescan", id=owner["id"])
+                witness = self.start_node("offline-read-only-witness")
+                witness_id = witness.add("ab", owner["read_key"])["id"]
+                witness.connect(witness_id, peer)
+                wait_for("witness receives independently published peer edit", 25,
+                         lambda: has_bytes(witness, payload))
+                witness.stop()
+            boundary = max(int(time.time()), baseline[b"main"][b"time"] + 1,
+                           local[b"main"][b"time"] if local else 0)
+            node.stop()
+
+        self.assertTrue(has_bytes(target, target_edit))
+        self.assertTrue(has_bytes(peer, peer_edit))
+        target.start(10)
+        peer.start(10)
+        # The target has its own accepted signed entry from offline scanning.
+        # Wait for actual convergence, not just a locally visible file.
+        wait_for("both independent edits converge on the later version", 25,
+                 lambda: has_bytes(target, winner) and has_bytes(peer, winner))
+        def committed_winner():
+            entry = target_version()
+            return (entry is not None and entry[b"main"][b"state"] == 1
+                    and entry[b"main"][b"size"] == len(winner)
+                    and (entry[b"sig"] == local[b"sig"] if target_wins
+                         else entry[b"main"][b"time"] > local[b"main"][b"time"]))
+        wait_for("winning signed target version committed", 10, committed_winner)
+        accepted = target_version()
+        if not target_wins:
+            self.assertEqual(accepted[b"main"][b"owner"], baseline[b"main"][b"owner"])
+
+        def check_archive():
+            versions = [row for row in target.http("GET", route + "/archive")["versions"]
+                        if row["path"] == name]
+            if target_wins:
+                self.assertEqual(versions, [])
+            else:
+                self.assertEqual(len(versions), 1)
+                self.assertEqual(versions[0]["reason"], "replace")
+                self.assertEqual(Path(versions[0]["archive_path"]).read_bytes(), target_edit)
+
+        check_archive()
+        target.http("POST", route + "/rescan")
+        peer.stop()
+        target.stop()
+        target.start(10)
+        self.assertTrue(has_bytes(target, winner))
+        self.assertEqual(target_version()[b"sig"], accepted[b"sig"])
+        check_archive()
+        peer.start(10)
+        # An outbound publication made after restart is a reconciliation
+        # barrier; the old competing branch cannot replace the accepted one.
+        marker = b"confirmed offline conflict reconciliation after restart"
+        write(target, "restart-marker.txt", marker)
+        wait_for("peer receives post-restart publication", 20,
+                 lambda: (peer.share / "restart-marker.txt").is_file()
+                 and (peer.share / "restart-marker.txt").read_bytes() == marker)
+        self.assertTrue(has_bytes(target, winner))
+        self.assertTrue(has_bytes(peer, winner))
+        self.assertEqual(target_version()[b"sig"], accepted[b"sig"])
+        check_archive()
+
     @requires_version("v2", feature="sync")
     def test_ignore_rules_protect_local_files_from_peer_updates_and_deletes(self):
         owner = self.start_node("owner", command=self.peer_command)
@@ -105,15 +298,23 @@ class SyncWorkflowTests(DaemonTestCase):
         (owner.share / "removed").symlink_to("discarded-target")
         updated = receiver.share / "updated"
         removed = receiver.share / "removed"
-        wait_until(lambda: updated.is_symlink() and removed.is_symlink())
-
-        def signed_entry():
+        def signed_entry(path=b"updated"):
             uri = (receiver.state / "rustle-sync.sqlite3").as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True)) as db:
-                return db.execute("SELECT entry FROM files WHERE folder=? AND path=?",
-                                  (fid, b"updated")).fetchone()[0]
+                row = db.execute("SELECT entry FROM files WHERE folder=? AND path=?",
+                                 (fid, path)).fetchone()
+                return row[0] if row is not None else None
 
+        # Both backends install the link before committing its signed record.
+        # Wait for both durable records as well as the filesystem state before
+        # restarting, rather than racing the database transaction.
+        wait_until(lambda: updated.is_symlink() and removed.is_symlink()
+                   and os.readlink(updated) == "old-target"
+                   and os.readlink(removed) == "discarded-target"
+                   and signed_entry() is not None
+                   and signed_entry(b"removed") is not None)
         before = signed_entry()
+        self.assertIsNotNone(before)
         receiver.stop()
         receiver.start(10)
         if writable:
@@ -291,3 +492,42 @@ class SyncWorkflowTests(DaemonTestCase):
 
         (source / name).unlink()
         wait_until(lambda: not (target.share / name).exists(), timeout=15)
+
+    @requires_version("v2", feature="sync")
+    def test_filesystem_notifications_drive_sync_without_periodic_scan(self):
+        sender = self.start_node("notify-sender", folder_rescan_interval=3600)
+        receiver = self.start_node("notify-receiver", command=self.peer_command, folder_rescan_interval=3600)
+        write(sender, "seed.txt", b"initial seed")
+        created = sender.add("ab")
+        joined = receiver.add("ab", created["read_key"])
+        receiver.connect(joined["id"], sender)
+        wait_for("initial seed file sync", 20,
+                 lambda: (receiver.share / "seed.txt").is_file()
+                 and (receiver.share / "seed.txt").read_bytes() == b"initial seed")
+
+        # All subsequent mutations must propagate via OS notifications (inotify / FSEvents),
+        # far sooner than the 3600s periodic rescan interval.
+        live = sender.share / "nested" / "live.txt"
+        live.parent.mkdir()
+        live.write_bytes(b"created-via-notification")
+        peer_live = receiver.share / "nested" / "live.txt"
+        wait_for("created file synced via OS notification", 15,
+                 lambda: peer_live.is_file() and peer_live.read_bytes() == b"created-via-notification")
+
+        live.write_bytes(b"updated-via-notification")
+        wait_for("updated file synced via OS notification", 15,
+                 lambda: peer_live.is_file() and peer_live.read_bytes() == b"updated-via-notification")
+
+        live.unlink()
+        wait_for("deleted file synced via OS notification", 15,
+                 lambda: not peer_live.exists())
+
+        ignore_list = sender.share / ".sync" / "IgnoreList"
+        ignore_list.parent.mkdir(exist_ok=True)
+        ignore_list.write_text("*.ignored\n", encoding="utf-8")
+        (sender.share / "skip.ignored").write_bytes(b"must stay local")
+        (sender.share / "after-rule.txt").write_bytes(b"visible after rule")
+        wait_for("post-rule file synced via OS notification", 15,
+                 lambda: (receiver.share / "after-rule.txt").is_file()
+                 and (receiver.share / "after-rule.txt").read_bytes() == b"visible after rule")
+        self.assertFalse((receiver.share / "skip.ignored").exists())

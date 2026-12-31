@@ -6,7 +6,7 @@ import os
 import secrets
 import stat
 
-from .filesystem import open_directory, open_source
+from .filesystem import install_noclobber, open_directory, open_source
 
 SUFFIX = b".rsls"
 PREVIOUS_SUFFIX = b".rustlelink"
@@ -54,9 +54,10 @@ def create_marker(root, path, tag):
             try:
                 with os.fdopen(fd, "wb") as file:
                     file.write(HEADER + tag + b"\n")
-                os.link(temp, path[-1], src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                install_noclobber(directory, temp, path[-1])
             finally:
-                os.unlink(temp, dir_fd=directory)
+                with suppress(FileNotFoundError):
+                    os.unlink(temp, dir_fd=directory)
     except OSError:
         # A real file, missing/unwritable parent, or a filesystem/name limit must
         # never prevent the actual share from syncing.

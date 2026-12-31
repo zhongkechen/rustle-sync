@@ -1,0 +1,95 @@
+name: Verify Homebrew on macOS
+description: Verify Homebrew on macOS
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      if: runner.environment == 'github-hosted'
+      with:
+        python-version: '3.13'
+    - name: Download and verify the exact released assets and source
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        repo=zhongkechen/rustle-sync
+        [[ "$GITHUB_REPOSITORY" == "$repo" ]]
+        version="$(PYTHONPATH=packaging/homebrew python3 -c 'import sys; from prepare_tap import stable_version; print(stable_version(sys.argv[1]))' "$RELEASE_TAG")"
+        downloads="$RUNNER_TEMP/homebrew-downloads"
+        mkdir "$downloads"
+        gh api "repos/$repo/releases/tags/$RELEASE_TAG" > "$downloads/release.json"
+        python3 -c 'import json, sys; r=json.load(open(sys.argv[1])); assert r["tag_name"] == sys.argv[2] and r["draft"] is False and r["prerelease"] is False and r.get("published_at")' "$downloads/release.json" "$RELEASE_TAG"
+        dmg="rustle-sync-${version}-macos-arm64.dmg"
+        gh release download "$RELEASE_TAG" --repo "$repo" --dir "$downloads" --pattern "$dmg" --pattern "$dmg.sha256"
+        curl --fail --location --silent --show-error --retry 2 --proto '=https' --proto-redir '=https' \
+          "https://github.com/$repo/archive/refs/tags/$RELEASE_TAG.tar.gz" -o "$downloads/$RELEASE_TAG.tar.gz"
+        python3 packaging/homebrew/prepare_tap.py --tag "$RELEASE_TAG" \
+          --release-json "$downloads/release.json" --downloads "$downloads" --output "$RUNNER_TEMP/homebrew-update"
+        bash packaging/homebrew/verify_dmg.sh "$downloads/$dmg" "$version"
+    - name: Audit and test in a disposable tap (macOS)
+      shell: bash
+      run: |
+        set -euo pipefail
+        brew tap-new --no-git rustle-ci/packaging
+        tap="$(brew --repository rustle-ci/packaging)"
+        mkdir -p "$tap/Casks" "$tap/Formula"
+        cp "$RUNNER_TEMP/homebrew-update/Casks/rustle-sync.rb" "$tap/Casks/"
+        cp "$RUNNER_TEMP/homebrew-update/Formula/rustle-sync-cli.rb" "$tap/Formula/"
+        brew style "$tap/Casks/rustle-sync.rb" "$tap/Formula/rustle-sync-cli.rb"
+        # The project tap accepts ad-hoc signed apps. Verify code seals separately
+        # rather than requiring the official cask Gatekeeper signing audit.
+        brew audit --cask --online --except=signing rustle-ci/packaging/rustle-sync
+        brew audit --formula --online rustle-ci/packaging/rustle-sync-cli
+        brew install --formula --build-from-source rustle-ci/packaging/rustle-sync-cli
+        brew test rustle-ci/packaging/rustle-sync-cli
+    - name: Install cask alongside the formula and verify independent CLI paths
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="${RELEASE_TAG#v}"
+        appdir="$RUNNER_TEMP/homebrew-apps"
+        mkdir "$appdir"
+        app="$appdir/Rustle Sync.app"
+        cli="$(brew --prefix)/bin/rustle-sync"
+        verify_cli() {
+          local actual
+          actual="$("$cli" --version)"
+          if [[ "$actual" != "rustle-sync $version" ]]; then
+            echo "::error::Unexpected standalone CLI version: $actual"
+            exit 1
+          fi
+        }
+        verify_app() {
+          # Never launch quarantined app code or change Gatekeeper policy.
+          local actual
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign --verify --strict --verbose=2 "$app/Contents/MacOS/RustleSync"
+          codesign --verify --strict --verbose=2 "$app/Contents/MacOS/rustle-sync"
+          actual="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          if [[ "$actual" != "$version" || ! -x "$app/Contents/MacOS/RustleSync" || ! -x "$app/Contents/MacOS/rustle-sync" ]]; then
+            echo "::error::Expected an executable Rustle Sync app and bundled CLI for $version"
+            exit 1
+          fi
+        }
+        for pass in install reinstall; do
+          brew install --cask --appdir="$appdir" rustle-ci/packaging/rustle-sync
+          verify_app
+          verify_cli
+          if [[ "$pass" == install ]]; then
+            python3 packaging/homebrew/verify_formula_lifecycle.py
+            verify_app
+          fi
+          brew uninstall --cask rustle-ci/packaging/rustle-sync
+          if [[ -e "$app" || -L "$app" ]]; then
+            echo "::error::Cask uninstall left the app in place"
+            exit 1
+          fi
+          verify_cli
+        done
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: stable-homebrew-update
+        path: ${{ runner.temp }}/homebrew-update
+        if-no-files-found: error
+        retention-days: 14

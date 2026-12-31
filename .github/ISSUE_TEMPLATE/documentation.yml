@@ -1,0 +1,27 @@
+name: Documentation
+description: Request a documentation correction, clarification, or design proposal
+labels: ["documentation"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for documentation fixes, clarifications, or ADR proposals without implementation.
+        See [CONTRIBUTING.md](https://github.com/zhongkechen/rustle-sync/blob/master/CONTRIBUTING.md#github-issue-and-pr-labels) for auxiliary labels.
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Link the page/section and describe what should be corrected, clarified, or proposed.
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Affected scope
+      description: Help maintainers add the matching auxiliary labels if OS- or implementation-specific.
+      options:
+        - label: Rust implementation (`rust`)
+        - label: Python implementation (`python`)
+        - label: Linux (`linux`)
+        - label: macOS (`macos`)
+        - label: Windows (`windows`)

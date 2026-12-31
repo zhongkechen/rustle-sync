@@ -37,6 +37,12 @@ impl AttributeStamp {
         }
     }
 
+    pub(super) fn rebase_device(&mut self, old: u64, new: u64) {
+        if self.dev == old {
+            self.dev = new;
+        }
+    }
+
     pub(super) fn value(self) -> Result<Value> {
         Ok(Value::List(vec![
             bytes(b"xattr"),
@@ -61,10 +67,10 @@ impl AttributeStamp {
 }
 
 #[derive(Default)]
-pub(super) struct StreamRules(Vec<(Vec<u8>, bool)>);
+pub(crate) struct StreamRules(Vec<(Vec<u8>, bool)>);
 
 impl StreamRules {
-    pub(super) fn read(root: &OpenDirectory) -> Result<Self> {
+    pub(crate) fn read(root: &OpenDirectory) -> Result<Self> {
         let file = match root
             .child(b".sync", false)
             .and_then(|dir| dir.open_file(b"StreamsList"))
@@ -105,6 +111,31 @@ impl StreamRules {
     pub(super) fn dormant(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// The CLI publisher shares the daemon's bounded allowlist and fd-based
+    /// reads. It never enumerates attributes without explicit stream rules.
+    pub(crate) fn selected_names(&self, file: &File) -> Result<Vec<Vec<u8>>> {
+        if self.dormant() {
+            return Ok(Vec::new());
+        }
+        let mut names = attribute_names(file)?;
+        names.retain(|name| self.includes(name));
+        names.sort();
+        Ok(names)
+    }
+
+    pub(crate) fn publication_source(
+        &self,
+        file: &File,
+        name: &[u8],
+    ) -> Result<Option<(File, Stamp)>> {
+        if !self.includes(name) {
+            return Ok(None);
+        }
+        attribute(file, name)?
+            .map(|value| data_file(&value))
+            .transpose()
+    }
 }
 
 fn is_missing_attr(err: Errno) -> bool {
@@ -126,24 +157,44 @@ fn unavailable(err: Errno) -> bool {
         )
 }
 
-fn attribute(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {
+#[derive(PartialEq, Eq)]
+enum AttributeValue {
+    Missing,
+    Oversized,
+    Value(Vec<u8>),
+}
+
+fn read_attribute(file: &File, name: &[u8]) -> Result<AttributeValue> {
     let name = std::ffi::OsStr::from_bytes(name);
-    let count = match unix::fgetxattr_query(file, name) {
-        Ok(count) if count > 0 => count,
-        Ok(_) => return Ok(None),
-        Err(error) if unavailable(error) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(count <= MAX_XATTR, "extended attribute exceeds 64 KiB");
-    let mut data = vec![0; count];
-    match unix::fgetxattr(file, name, data.as_mut_slice()) {
-        Ok(actual) if actual > 0 => {
-            data.truncate(actual);
-            Ok(Some(data))
+    for _ in 0..3 {
+        let count = match unix::fgetxattr_query(file, name) {
+            Ok(count) if count > 0 => count,
+            Ok(_) => return Ok(AttributeValue::Missing),
+            Err(error) if unavailable(error) => return Ok(AttributeValue::Missing),
+            Err(error) => return Err(error.into()),
+        };
+        if count > MAX_XATTR {
+            return Ok(AttributeValue::Oversized);
         }
-        Ok(_) => Ok(None),
-        Err(error) if unavailable(error) => Ok(None),
-        Err(error) => Err(error.into()),
+        let mut data = vec![0; count];
+        match unix::fgetxattr(file, name, data.as_mut_slice()) {
+            Ok(actual) if actual > 0 => {
+                data.truncate(actual);
+                return Ok(AttributeValue::Value(data));
+            }
+            Ok(_) => return Ok(AttributeValue::Missing),
+            Err(Errno::RANGE) => continue,
+            Err(error) if unavailable(error) => return Ok(AttributeValue::Missing),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(AttributeValue::Oversized)
+}
+
+fn attribute(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {
+    match read_attribute(file, name)? {
+        AttributeValue::Value(data) => Ok(Some(data)),
+        AttributeValue::Missing | AttributeValue::Oversized => Ok(None),
     }
 }
 
@@ -182,20 +233,31 @@ pub(super) fn confirms_attribute_absence(
 }
 
 fn attribute_names(file: &File) -> Result<Vec<Vec<u8>>> {
-    let count = match unix::flistxattr_query(file) {
-        Ok(count) if count > 0 => count,
-        Ok(_) => return Ok(Vec::new()),
-        Err(error) if unavailable(error) => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(count <= MAX_XATTR, "extended attribute names exceed 64 KiB");
-    let mut names = vec![0; count];
-    let count = unix::flistxattr(file, names.as_mut_slice())?;
-    Ok(names[..count]
-        .split(|&byte| byte == 0)
-        .filter(|name| !name.is_empty())
-        .map(<[u8]>::to_vec)
-        .collect())
+    for _ in 0..3 {
+        let count = match unix::flistxattr_query(file) {
+            Ok(count) if count > 0 => count,
+            Ok(_) => return Ok(Vec::new()),
+            Err(error) if unavailable(error) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        if count > MAX_XATTR {
+            return Ok(Vec::new());
+        }
+        let mut names = vec![0; count];
+        match unix::flistxattr(file, names.as_mut_slice()) {
+            Ok(actual) => {
+                return Ok(names[..actual]
+                    .split(|&byte| byte == 0)
+                    .filter(|name| !name.is_empty())
+                    .map(<[u8]>::to_vec)
+                    .collect());
+            }
+            Err(Errno::RANGE) => continue,
+            Err(error) if unavailable(error) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(Vec::new())
 }
 
 fn data_file(data: &[u8]) -> Result<(File, Stamp)> {
@@ -291,12 +353,106 @@ pub(crate) struct PendingAttribute {
     wire: RelativePath,
     parent: File,
     before: Stamp,
-    value: Option<Vec<u8>>,
+    value: AttributeValue,
     restoring: bool,
     name: Vec<u8>,
 }
 
 impl Folder {
+    fn wants_ciphertext_stream(&self, entry: &Value, index: &Index) -> Result<bool> {
+        let wire = entry_path(entry, &self.key)?;
+        let main = entry.field("main")?;
+        if self.key.kind != b'F'
+            || !self.running()
+            || !self.visible_on_volume(&wire)
+            || (main.num("state")? == 1
+                && !(1..=MAX_XATTR as i64).contains(&main.number_or("size", 0)?))
+        {
+            return Ok(false);
+        }
+        if let Some(prior) = index.entries.get(&wire) {
+            if prior.entry.data("sig")? == entry.data("sig")? {
+                let actual = crate::crypto::ciphertext_stream_path(&wire);
+                let observed = super::open_share_file(&self.root, &actual)
+                    .and_then(|file| Ok(stamp(&file.metadata()?)))
+                    .ok();
+                return Ok(
+                    main.num("state")? == 1 && (prior.stamp.is_none() || prior.stamp != observed)
+                );
+            }
+            return newer(entry, &prior.entry, &self.key);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn begin_ciphertext_stream(&self, entry: &Value) -> Result<bool> {
+        self.wants_ciphertext_stream(entry, &self.index.lock().unwrap())
+    }
+
+    pub(crate) fn finish_ciphertext_stream(
+        &self,
+        entry: &Value,
+        payload: Option<(Vec<u8>, Value)>,
+    ) -> Result<()> {
+        let mut index = self.index.lock().unwrap();
+        self.verify_bound_root()?;
+        if !self.wants_ciphertext_stream(entry, &index)? {
+            return Ok(());
+        }
+        let wire = entry_path(entry, &self.key)?;
+        let actual = crate::crypto::ciphertext_stream_path(&wire);
+        let (name, parents) = actual.split_last().context("missing stream path")?;
+        let mut dir = OpenDirectory::root(&self.root)?;
+        let mut missing = false;
+        for part in parents {
+            match dir.child(part, payload.is_some()) {
+                Ok(child) => dir = child,
+                Err(error) if error.downcast_ref::<Errno>() == Some(&Errno::NOENT) => {
+                    missing = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let (stamp, info) = if let Some((ciphertext, info)) = payload {
+            ensure!(
+                !missing && entry.field("main")?.num("size")? == ciphertext.len() as i64,
+                "invalid ciphertext stream length"
+            );
+            if let Some(existing) = dir.status(name)? {
+                ensure!(
+                    existing.is_file(),
+                    "ciphertext stream is not a regular file"
+                );
+            }
+            dir.save(name, &ciphertext)?;
+            let file = dir.open_file(name)?;
+            (Some(stamp(&file.metadata()?)), Some(info))
+        } else {
+            if !missing {
+                if let Some(status) = dir.status(name)? {
+                    ensure!(status.is_file(), "ciphertext stream is not a regular file");
+                    dir.remove_file(name)?;
+                    dir.0.sync_all()?;
+                }
+            }
+            (None, None)
+        };
+        self.record_entries(
+            &mut index,
+            vec![(
+                wire,
+                Record {
+                    entry: entry.clone(),
+                    stamp,
+                    attribute_stamp: None,
+                    info,
+                },
+            )],
+            true,
+        )
+    }
+
     fn read_attribute_path(&self, path: &RelativePath) -> Result<Option<(File, Vec<u8>)>> {
         let (attr, parent) = path
             .split_last()
@@ -331,6 +487,9 @@ impl Folder {
         }
         let wire = entry_path(entry, &self.key)?;
         let logical = self.key.logical(entry.field("main")?)?;
+        if logical.num("state")? == 1 && logical.num("size").unwrap_or(0) > MAX_XATTR as i64 {
+            return Ok(None);
+        }
         let path = read_path(logical.field("path")?)?;
         let mut restoring = false;
         if let Some(current) = index.entries.get(&wire) {
@@ -346,8 +505,8 @@ impl Folder {
             return Ok(None);
         };
         let before = stamp(&parent.metadata()?);
-        let value = attribute(&parent, &name)?;
-        if restoring && value.is_some() {
+        let value = read_attribute(&parent, &name)?;
+        if restoring && !matches!(value, AttributeValue::Missing) {
             return Ok(None);
         }
         Ok(Some(PendingAttribute {
@@ -371,6 +530,7 @@ impl Folder {
         payload: Option<(Vec<u8>, Value)>,
     ) -> Result<()> {
         let mut index = self.index.lock().unwrap();
+        self.verify_bound_root()?;
         let Some(current) = self.attribute_plan(&pending.entry, &index)? else {
             return Ok(());
         };
@@ -393,6 +553,7 @@ impl Folder {
                     Some(info),
                     Some(AttributeStamp::observed(current.before, &bytes)),
                 ),
+                Err(Errno::EXIST) if current.restoring => return Ok(()),
                 Err(error) if unavailable(error) => return Ok(()),
                 Err(error) => return Err(error.into()),
             }
@@ -514,6 +675,76 @@ mod tests {
                 .num("state")?,
             2
         );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_attribute_is_skipped_without_failing_scan_or_deleting() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("share");
+        fs::create_dir_all(root.join(".sync"))?;
+        fs::write(
+            root.join(".sync/StreamsList"),
+            b"user.fixture\nuser.oversized\ncom.apple.ResourceFork\n",
+        )?;
+        fs::write(root.join("note"), b"file body")?;
+        fs::write(root.join("sibling"), b"other file")?;
+        let file = File::open(root.join("note"))?;
+        unix::fsetxattr(
+            &file,
+            OsStr::new("user.fixture"),
+            b"small",
+            XattrFlags::empty(),
+        )?;
+        let key = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&key.text)?,
+            tmp.path().join("index"),
+            [43; 20],
+            true,
+            Preferences::default(),
+        )?;
+        folder.scan()?;
+        let small_path = vec![b"note".to_vec(), b"user.fixture".to_vec()];
+        let original = folder.index.lock().unwrap().entries[&small_path]
+            .entry
+            .clone();
+
+        // An attribute that grows past MAX_XATTR must not be reported as deleted.
+        unix::fremovexattr(&file, OsStr::new("user.fixture"))?;
+        folder.scan_with_attribute_query(|_, _| Ok(MAX_XATTR + 1))?;
+        assert!(folder.index.lock().unwrap().entries[&small_path].entry == original);
+
+        // When the filesystem supports > 64 KiB xattrs (e.g. macOS APFS resource forks),
+        // scanning skips the oversized attribute while indexing normal files and small xattrs.
+        let large_name = if cfg!(target_os = "macos") {
+            "com.apple.ResourceFork"
+        } else {
+            "user.oversized"
+        };
+        let oversized = vec![b'R'; MAX_XATTR + 4096];
+        unix::fsetxattr(
+            &file,
+            OsStr::new("user.fixture"),
+            b"small",
+            XattrFlags::empty(),
+        )?;
+        if unix::fsetxattr(
+            &file,
+            OsStr::new(large_name),
+            &oversized,
+            XattrFlags::empty(),
+        )
+        .is_ok()
+        {
+            folder.scan()?;
+            let entries = &folder.index.lock().unwrap().entries;
+            assert!(entries.contains_key(&vec![b"note".to_vec()]));
+            assert!(entries.contains_key(&vec![b"sibling".to_vec()]));
+            assert!(entries.contains_key(&small_path));
+            assert!(!entries.contains_key(&vec![b"note".to_vec(), large_name.as_bytes().to_vec()]));
+        }
         Ok(())
     }
 }

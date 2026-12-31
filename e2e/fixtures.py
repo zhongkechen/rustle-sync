@@ -36,16 +36,22 @@ class DaemonTestCase(unittest.TestCase):
         self.ports = iter(zip(ports[::2], ports[1::2]))
         self.nodes = []
 
-    def make_node(self, name, *, api_key=None, listen_host=LOOPBACK, command=None, **config):
+    def make_node(self, name, *, api_key=None, listen_host=LOOPBACK, command=None,
+                  share_basename=None, serve_args=(), **config):
+        # Keep the fixture's directory choice out of the daemon configuration.
+        fixture = {} if share_basename is None else {"share_basename": share_basename}
         node = (command or self.command).make(name, self.root / name, *next(self.ports),
-                             api_key=api_key, listen_host=listen_host,
-                             config={"directory_root": str(self.root), **config})
+                             api_key=api_key, listen_host=listen_host, serve_args=serve_args,
+                             config={"directory_root": str(self.root), **config}, **fixture)
         self.nodes.append(node)
         self.addCleanup(self.stop_node, node)
         return node
 
     def stop_node(self, node):
-        node.stop()
+        if self.logs is not None:
+            node.stop()
+        else:
+            getattr(node, "close", node.stop)()
         if self.logs is not None and node.log.is_file():
             case = self.id().rsplit(".", 1)[-1]
             destination = self.logs / f"{case}-{node.role}-{uuid4().hex}.log"

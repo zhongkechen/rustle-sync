@@ -2,38 +2,44 @@
 
 """Recovery from an interrupted transfer and from a ciphertext-only replica."""
 
+from base64 import b32encode
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from hashlib import sha1, sha256, shake_256
+from pathlib import Path
 from select import select
 import socket
+import shutil
 import sqlite3
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 from stat import S_ISREG
 import subprocess
 from client_adapters import cli_invocation, mark_case_failed
-from threading import Thread
+from threading import Event, Thread
+import time
 from typing import Callable
 
 from client_adapters import LOOPBACK
-from disk_contract import data, decode, stopped_data
+from disk_contract import data, decode, encode, stopped_data
 from fixtures import DaemonTestCase
 from profiles import requires_version
 from sync_scenarios import progress, wait_for, write
 
 
-def count_downstream_from(backup_port):
+def count_downstream_from(backup_port, *, release=None):
     chunks = []
 
     class Forwarder(BaseRequestHandler):
         def handle(self):
-            with socket.create_connection((LOOPBACK, backup_port), timeout=3) as backup:
+            with suppress(ConnectionRefusedError), socket.create_connection((LOOPBACK, backup_port), timeout=3) as backup:
                 outlets = {self.request: backup, backup: self.request}
                 # A daemon stopping may reset a live tunnel rather than send EOF.
                 with suppress(ConnectionResetError, BrokenPipeError):
                     while True:
                         ready, _, _ = select(list(outlets), [], [])
                         for source in ready:
+                            if release is not None:
+                                release.wait()
                             data = source.recv(64 * 1024)
                             if not data:
                                 return
@@ -44,6 +50,166 @@ def count_downstream_from(backup_port):
     server = ThreadingTCPServer((LOOPBACK, 0), Forwarder)
     server.daemon_threads = True
     return server, chunks
+
+
+class ReplacementSafetyTests(DaemonTestCase):
+    """An in-flight newer version must not damage the installed predecessor."""
+
+    name = "replace.bin"
+    old = b"complete original file\n" * 4096
+    replacement = shake_256(b"replacement safety").digest(4 * 1024 * 1024)
+    edited = b"independent local edit\n" * 4096
+
+    def prepare_replacement(self, *, writable=False):
+        sender = self.start_node("replacement-source", command=self.peer_command)
+        receiver = self.start_node("replacement-target")
+        owner = sender.add("ab")
+        fid = receiver.add("ab", owner["key"] if writable else owner["read_key"])["id"]
+        route = f"folders/{fid}"
+        receiver.http("PATCH", route + "/prefs", {"deletetotrash": True})
+        release = Event()
+        release.set()
+        proxy, chunks = count_downstream_from(sender.peer_port, release=release)
+        thread = Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(proxy.shutdown)
+        self.addCleanup(release.set)
+        receiver.http("POST", route + "/knownhosts", {"host": LOOPBACK, "port": proxy.server_address[1]})
+        destination = receiver.share / self.name
+        write(sender, self.name, self.old)
+
+        def committed_old():
+            records = data(receiver, "SELECT entry FROM files WHERE folder=? AND path=?",
+                           (fid, self.name.encode()))
+            return (destination.is_file() and destination.read_bytes() == self.old
+                    and bool(records) and decode(records[0][0])[b"main"][b"size"] == len(self.old))
+
+        wait_for("complete original version installed", 25, committed_old)
+        self.assertEqual(receiver.http("GET", route + "/archive")["versions"], [])
+        receiver.http("PATCH", "client/settings", {"dlrate": 512})
+        write(sender, self.name, self.replacement)
+        checkpoint = None
+
+        def partial():
+            nonlocal checkpoint
+            self.assertTrue(destination.read_bytes() == self.old, "partial replacement changed the live path")
+            checkpoint = self.replacement_checkpoint(receiver, fid)
+            return checkpoint is not None and checkpoint[1] >= len(self.replacement) // 4
+
+        wait_for("verified replacement pieces while the original remains intact", 20, partial)
+        self.assertLess(checkpoint[1], len(self.replacement))
+        return sender, receiver, fid, destination, release, chunks, checkpoint
+
+    def replacement_checkpoint(self, receiver, fid, *, stopped=False):
+        query = stopped_data if stopped else data
+        args = (fid, self.name.encode())
+        rows = query(receiver, "SELECT entry,info FROM partial_files WHERE folder=? AND path=?", args)
+        if not rows:
+            return None
+        entry, info = map(decode, rows[0])
+        self.assertEqual(info[b"length"], len(self.replacement))
+        length = info[b"piece length"]
+        self.assertGreater(len(self.replacement), length)
+        rows = query(receiver, "SELECT piece,length FROM partial_stage_progress "
+                     "WHERE folder=? AND path=? AND signature=?", (*args, entry[b"sig"]))
+        complete = sum(count for i, count in rows
+                       if 0 <= i * length < len(self.replacement)
+                       and count == min(length, len(self.replacement) - i * length))
+        return entry, complete
+
+    def check_replacement(self, receiver, fid, destination):
+        route = f"folders/{fid}"
+
+        def complete():
+            if destination.read_bytes() != self.replacement:
+                return False
+            rows = data(receiver, "SELECT entry FROM files WHERE folder=? AND path=?", (fid, self.name.encode()))
+            if not rows or decode(rows[0][0])[b"main"][b"size"] != len(self.replacement):
+                return False
+            versions = [v for v in receiver.http("GET", route + "/archive")["versions"] if v["path"] == self.name]
+            return len(versions) == 1 and Path(versions[0]["archive_path"]).read_bytes() == self.old
+
+        wait_for("complete replacement and recoverable original archive", 25, complete)
+
+    @requires_version("v2", feature="recovery")
+    def test_replacement_preserves_original_until_full_install(self):
+        sender, receiver, fid, destination, release, chunks, checkpoint = self.prepare_replacement()
+        receiver.http("PATCH", "client/settings", {"dlrate": 0})
+        self.check_replacement(receiver, fid, destination)
+
+    @requires_version("v2", feature="recovery")
+    def test_interrupted_replacement_preserves_original_and_archives_after_resume(self):
+        sender, receiver, fid, destination, release, chunks, checkpoint = self.prepare_replacement()
+        # Abruptly stop only the receiving process with a verified partial replacement.
+        receiver.process.kill()
+        receiver.process.wait(timeout=8)
+        self.assertNotEqual(receiver.process.returncode, 0)
+        self.assertTrue(destination.read_bytes() == self.old, "original bytes changed")
+        sender.stop()
+        retained = self.replacement_checkpoint(receiver, fid, stopped=True)
+        self.assertIsNotNone(retained)
+        self.assertEqual(retained[0][b"sig"], checkpoint[0][b"sig"])
+        self.assertGreaterEqual(retained[1], checkpoint[1])
+        self.assertLess(retained[1], len(self.replacement))
+        receiver.start(10)
+        self.assertTrue(destination.read_bytes() == self.old, "original bytes changed")
+        self.assertEqual(self.replacement_checkpoint(receiver, fid)[1], retained[1])
+        self.assertEqual(receiver.http("GET", f"folders/{fid}/archive")["versions"], [])
+        before = sum(chunks)
+        receiver.http("PATCH", "client/settings", {"dlrate": 0})
+        sender.start(10)
+        self.check_replacement(receiver, fid, destination)
+        # The restarted target must use the previously verified pieces.
+        transferred = sum(chunks) - before
+        self.assertGreater(transferred, 0)
+        self.assertLessEqual(transferred, len(self.replacement) - retained[1] + 512 * 1024)
+        sender.stop()
+        receiver.stop()
+        self.assertEqual(stopped_data(receiver, "SELECT path FROM partial_files WHERE folder=?", (fid,)), [])
+        receiver.start(10)
+        self.check_replacement(receiver, fid, destination)
+
+    @requires_version("v2", feature="recovery")
+    def test_concurrent_local_edit_survives_held_replacement(self):
+        sender, receiver, fid, destination, release, chunks, checkpoint = self.prepare_replacement(writable=True)
+        # Stop forwarding without cancelling the active socket or changing folder preferences.
+        release.clear()
+        self.assertTrue(destination.read_bytes() == self.old, "original bytes changed")
+        remote_time = checkpoint[0][b"main"][b"time"]
+        wait_for("clock past incoming signed version", 5, lambda: int(time.time()) > remote_time)
+        write(receiver, self.name, self.edited)
+        route = f"folders/{fid}"
+
+        def local_version():
+            self.assertTrue(destination.read_bytes() == self.edited, "stale installation overwrote the local edit")
+            rows = data(receiver, "SELECT entry FROM files WHERE folder=? AND path=?", (fid, self.name.encode()))
+            return (bool(rows) and decode(rows[0][0])[b"main"][b"time"] > remote_time
+                    and decode(rows[0][0])[b"main"][b"size"] == len(self.edited))
+
+        self.assertTrue(destination.read_bytes() == self.edited, "local edit changed before release")
+        self.assertLess(self.replacement_checkpoint(receiver, fid)[1], len(self.replacement))
+        release.set()
+        receiver.http("PATCH", "client/settings", {"dlrate": 0})
+        receiver.http("POST", route + "/rescan")
+        wait_for("newer local version signed after release", 10, local_version)
+        peer_path = sender.share / self.name
+
+        def converged():
+            self.assertTrue(destination.read_bytes() == self.edited, "stale installation overwrote the local edit")
+            return peer_path.is_file() and peer_path.read_bytes() == self.edited
+
+        wait_for("newer local edit reaches the assisting peer", 25, converged)
+        receiver.http("POST", route + "/rescan")
+        self.assertTrue(local_version())
+        # A stale remote replacement cannot archive or replace the local edit.
+        self.assertEqual(receiver.http("GET", route + "/archive")["versions"], [])
+        sender.stop()
+        receiver.stop()
+        receiver.start(10)
+        self.assertTrue(local_version())
+        self.assertEqual(receiver.http("GET", route + "/archive")["versions"], [])
 
 
 class PartialSourcesTests(DaemonTestCase):
@@ -375,3 +541,149 @@ class RecoveryTests(DaemonTestCase):
         self.assertEqual(fingerprints(recovered), fingerprints(payloads), "restored files")
         self.assertEqual(fingerprints({name: path.read_bytes() for name, path in replica_files().items()}),
                          fingerprints(snapshot), "ciphertext changed during offline recovery")
+
+
+    @requires_version("rustle", feature="encrypted-replicas")
+    def test_portable_f_recovery_retains_immutable_generations(self):
+        self._portable_f_recovery(producer_under_test=True)
+
+    @requires_version("rustle", feature="encrypted-replicas")
+    def test_portable_f_recovery_reads_peer_generation(self):
+        self._portable_f_recovery(producer_under_test=False)
+
+    def _portable_f_recovery(self, *, producer_under_test):
+        writer = self.start_node("portable-writer", command=self.peer_command if producer_under_test else self.command)
+        replica = self.start_node("portable-replica", command=self.command if producer_under_test else self.peer_command)
+        owner = writer.control("share_create", path=str(writer.share), force=True,
+                               encrypted=True, searchlan=False)
+        old = b"older ciphertext generation" * 8192
+        newer = b"newer ciphertext generation" * 16384
+        write(writer, "file.bin", old)
+        write(writer, "deleted.bin", b"retained in previous generation")
+        write(writer, "nested/empty", b"")
+        (writer.share / "nested/link").symlink_to("../file.bin")
+        replica_folder = replica.add("def", owner["encryptsecret"])
+        replica.connect(replica_folder["id"], writer)
+        recovery = replica.share / ".sync/Recovery"
+
+        def current(predicate):
+            try:
+                selector = (recovery / "CURRENT").read_bytes()
+                raw = (recovery / selector.strip().decode("ascii") / "index").read_bytes()
+            except FileNotFoundError:
+                return None
+            self.assertEqual(len(selector), 65)
+            self.assertEqual(selector, sha256(raw).hexdigest().encode("ascii") + b"\n")
+            index = decode(raw)
+            self.assertEqual(set(index), {b"format", b"share_id", b"public", b"entries"})
+            self.assertEqual(index[b"format"], b"F")
+            self.assertEqual(len(index[b"public"]), 32)
+            rows = index[b"entries"]
+            self.assertEqual([row[b"path"] for row in rows], sorted(row[b"path"] for row in rows))
+            if predicate([row[b"entry"][b"main"] for row in rows]):
+                return selector, raw, index
+            return None
+
+        def sizes(main):
+            return sorted(row.get(b"size", 0) for row in main if row[b"state"] == 1 and row[b"type"] == 1)
+
+        first_sizes = sorted([len(old), len(b"retained in previous generation"), 0, 0])
+        wait_for("first durable portable generation", 30, lambda: current(lambda rows: sizes(rows) == first_sizes))
+        first, first_raw, first_index = current(lambda rows: sizes(rows) == first_sizes)
+        write(writer, "file.bin", newer)
+        (writer.share / "deleted.bin").unlink()
+        second_sizes = sorted([len(newer), 0, 0])
+        wait_for("replacement and tombstone in new portable generation", 30, lambda: current(
+            lambda rows: sizes(rows) == second_sizes and any(row[b"state"] == 2 for row in rows)))
+        second, second_raw, second_index = current(
+            lambda rows: sizes(rows) == second_sizes and any(row[b"state"] == 2 for row in rows))
+        self.assertNotEqual(first, second)
+        writer.stop()
+        replica.stop()
+
+        # Copy only the recovery directory to a fresh host. Neither original
+        # daemon state nor mutable ciphertext files are available to restoration.
+        clean = self.root / "standalone"
+        portable = clean / ".sync/Recovery"
+        shutil.copytree(recovery, portable)
+        self.assertEqual((portable / first.strip().decode("ascii") / "index").read_bytes(), first_raw)
+        self.assertEqual((portable / second.strip().decode("ascii") / "index").read_bytes(), second_raw)
+        for raw in (first_raw, second_raw):
+            self.assertNotIn(b"file.bin", raw)
+            self.assertNotIn(owner["rosecret"].encode("ascii"), raw)
+            self.assertNotIn(str(replica.share.parent).encode(), raw)
+        for index in (first_index, second_index):
+            for row in index[b"entries"]:
+                self.assertEqual(set(row[b"entry"]), {b"main", b"sig"})
+                for length, digest in row[b"blocks"]:
+                    block = portable / "blocks" / digest.hex()
+                    self.assertEqual(block.stat().st_size, length)
+                    self.assertEqual(sha256(block.read_bytes()).digest(), digest)
+        incomplete = portable / ("0" * 64)
+        incomplete.mkdir()
+        (incomplete / "index").write_bytes(b"incomplete")
+
+        def restore(command, key, output):
+            # Both CLIs read the key through the filesystem API. A pipe via
+            # /dev/stdin keeps it out of argv, logs, and temporary disk files.
+            return subprocess.run(cli_invocation(command, "decrypt", "--key-file", "/dev/stdin",
+                                  str(portable), str(clean), str(output)), input=key,
+                                  cwd=self.root, capture_output=True, text=True, timeout=20)
+
+        def verify_output(output, expected, deleted):
+            self.assertEqual(sha256((output / "file.bin").read_bytes()).digest(), sha256(expected).digest())
+            self.assertEqual((output / "nested/empty").read_bytes(), b"")
+            self.assertEqual((output / "nested/link").readlink(), Path("../file.bin"))
+            if deleted:
+                self.assertFalse((output / "deleted.bin").exists())
+            else:
+                self.assertEqual((output / "deleted.bin").read_bytes(), b"retained in previous generation")
+
+        # Both matrix roles exercise the target CLI.
+        for name, key in (("E", owner["rosecret"]), ("D", owner["secret"])):
+            output = self.root / f"portable-{name}"
+            restored = restore(self.command, key, output)
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+            self.assertIn("completeness or freshness", restored.stdout)
+            verify_output(output, newer, True)
+
+        old_output = self.root / "portable-historical"
+        (portable / "CURRENT").write_bytes(first)
+        restored = restore(self.command, owner["rosecret"], old_output)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        verify_output(old_output, old, False)
+        (portable / "CURRENT").write_bytes(second)
+
+        refused = self.root / "portable-refused"
+        refused.mkdir()
+        def rejects(key=owner["rosecret"]):
+            result = restore(self.command, key, refused)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(refused.is_dir())
+            self.assertEqual(list(refused.iterdir()), [])
+        rejects(owner["encryptsecret"])
+        rejects("D" + b32encode(bytes(20)).decode("ascii"))
+        digest = next(digest for row in second_index[b"entries"] for _, digest in row[b"blocks"])
+        block = portable / "blocks" / digest.hex()
+        original = block.read_bytes()
+        block.unlink()
+        rejects()
+        block.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        rejects()
+        block.write_bytes(original)
+
+        # Recomputed local index digest is not a substitute for a signature.
+        row = second_index[b"entries"][0]
+        row[b"entry"][b"sig"] = bytes(64)
+        bad = encode(second_index)
+        forged = sha256(bad).hexdigest()
+        (portable / forged).mkdir()
+        (portable / forged / "index").write_bytes(bad)
+        (portable / "CURRENT").write_bytes(forged.encode("ascii") + b"\n")
+        rejects()
+        (portable / "CURRENT").write_bytes(b"../invalid\n")
+        rejects()
+        (portable / "CURRENT").write_bytes(second)
+        restored = restore(self.command, owner["rosecret"], refused)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        verify_output(refused, newer, True)

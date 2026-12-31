@@ -16,7 +16,7 @@ from sync_scenarios import observe_for, wait_for, write
 class LifecycleTests(DaemonTestCase):
     @requires_version("v3", feature="devices")
     def test_master_link_automatically_syncs_new_shares_to_linked_devices(self):
-        owner = self.start_node("master-owner", command=self.peer_command)
+        owner = self.start_node("master-owner", command=self.peer_command, share_basename="documents")
         follower = self.start_node("master-follower")
         identity = owner.control("master_create", **{"name": "Device group", "searchlan": False})
         owner_address = f"{LOOPBACK}:{owner.peer_port}"
@@ -37,7 +37,7 @@ class LifecycleTests(DaemonTestCase):
 
         publish_share("documents", owner.share, {"version": 4})
         follower.stop()
-        encrypted = owner.root / "encrypted"
+        encrypted = owner.root / "vault"
         encrypted.mkdir()
         expected = b"Share added while the linked device was offline\n"
         owner.control("share_create", path=str(encrypted), name="vault", force=True,
@@ -59,7 +59,7 @@ class LifecycleTests(DaemonTestCase):
 
     @requires_version("v3", feature="devices")
     def test_master_link_disconnected_target_does_not_create_local_directory(self):
-        owner = self.start_node("master-owner", command=self.peer_command)
+        owner = self.start_node("master-owner", command=self.peer_command, share_basename="documents")
         observer = self.start_node("master-observer")
         identity = owner.control("master_create", **{"name": "Device group", "searchlan": False})
         observer.http("POST", "master", {"secret": identity["secret"], "defaultsynclevel": 0,

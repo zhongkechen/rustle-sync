@@ -3,11 +3,14 @@
 """Shared path validation and verified file installation."""
 
 from contextlib import contextmanager, nullcontext
+import ctypes
+import errno
 import hashlib
 import os
 from pathlib import Path
 import secrets
 import stat
+import sys
 
 from .posix_acl import apply_owner
 
@@ -63,8 +66,8 @@ def manifest_mode(logical, default=None):
 
 
 def directory_mtime(logical):
-    # A POSIX directory manifest can carry only the version timestamp.
-    if b"mtime" not in logical and _posix_mode(logical) is not None:
+    # Directory manifests can carry the modification time as the version timestamp.
+    if b"mtime" not in logical and logical.get(b"type") == 2:
         return logical.get(b"time")
     return logical.get(b"mtime")
 
@@ -202,6 +205,61 @@ def remove_entry(output, path, *, is_dir=False, is_symlink=False):
         return False
 
 
+def _exclusive_rename():
+    """Return the platform's directory-relative no-replace rename, if present."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        function, flag = getattr(libc, "renameatx_np", None), 0x00000004  # RENAME_EXCL
+    elif sys.platform.startswith("linux"):
+        function, flag = getattr(libc, "renameat2", None), 1  # RENAME_NOREPLACE
+    else:
+        return None
+    if function is None:
+        return None
+    function.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    function.restype = ctypes.c_int
+
+    def rename(directory, source, target):
+        if function(directory, os.fsencode(source), directory, os.fsencode(target), flag):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), target)
+    return rename
+
+
+_EXCLUSIVE_RENAME = _exclusive_rename()
+_RENAME_UNSUPPORTED = frozenset((errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM))
+
+
+NO_CLOBBER_UNSUPPORTED = "Destination volume cannot safely install a file without overwriting"
+
+
+class NoClobberUnsupported(OSError):
+    """Neither atomic no-replace operation is available for this file."""
+
+
+def install_noclobber(directory, source, target):
+    """Publish a staged regular file/symlink without overwriting any destination.
+
+    Some volumes cannot hard-link regular files. Use an exclusive rename when
+    available; if unsupported, a link is the only safe fallback. Leave the
+    staged entry untouched on failure. Successful linking leaves staging for
+    the caller's cleanup, just like the previous hard-link implementation.
+    """
+    if _EXCLUSIVE_RENAME is not None:
+        try:
+            _EXCLUSIVE_RENAME(directory, source, target)
+            return
+        except OSError as error:
+            if error.errno not in _RENAME_UNSUPPORTED:
+                raise
+    try:
+        os.link(source, target, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+    except OSError as error:
+        if error.errno in _RENAME_UNSUPPORTED | {errno.EPERM, errno.EMLINK}:
+            raise NoClobberUnsupported(errno.ENOTSUP, NO_CLOBBER_UNSUPPORTED, target) from error
+        raise
+
+
 def write_symlink(output, path, target, *, before_replace=None):
     """Atomically create or replace a validated relative symbolic link without following symlinks."""
     parts = safe_path(path)
@@ -229,10 +287,7 @@ def write_symlink(output, path, target, *, before_replace=None):
                     if not safe_share_symlink(output, parts, target):
                         raise ValueError("Symbolic link target changed during installation")
                     if status is None:
-                        os.link(
-                            replacement, name, src_dir_fd=directory, dst_dir_fd=directory,
-                            follow_symlinks=False,
-                        )
+                        install_noclobber(directory, replacement, name)
                     else:
                         os.replace(replacement, name, src_dir_fd=directory, dst_dir_fd=directory)
         finally:
@@ -344,7 +399,10 @@ def install_chunks(output, path, chunks, *, before_replace=None, compare=False, 
                 with open_directory(output, path[:-1]) as current_directory:
                     if not os.path.samestat(os.fstat(current_directory), os.fstat(directory)):
                         raise OSError("Destination directory changed during transfer")
-                    os.replace(replacement, name, src_dir_fd=directory, dst_dir_fd=directory)
+                    if status is None:
+                        install_noclobber(directory, replacement, name)
+                    else:
+                        os.replace(replacement, name, src_dir_fd=directory, dst_dir_fd=directory)
         finally:
             try:
                 os.unlink(replacement, dir_fd=directory)

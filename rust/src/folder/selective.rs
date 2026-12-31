@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 
 use anyhow::{ensure, Context, Result};
 use rustix::fs as unix;
@@ -14,8 +16,8 @@ use crate::bencode::{int, Value};
 use crate::crypto::{random, read_path, sha1, RelativePath};
 
 use super::{
-    stamp, Folder, IgnoreRules, Index, OpenDirectory, PlaceholderState, Record, Stamp,
-    INDEX_IMPORT_BATCH,
+    rename_file_noclobber, stamp, Folder, IgnoreRules, Index, OpenDirectory, PlaceholderState,
+    Record, RootIdentity, Stamp, INDEX_IMPORT_BATCH,
 };
 
 pub(super) const SUFFIX: &[u8] = b".rsls";
@@ -91,18 +93,29 @@ impl Preferences {
     }
 }
 
+fn marker_suffix(name: &[u8]) -> bool {
+    name.ends_with(SUFFIX) || name.ends_with(PREVIOUS_SUFFIX)
+}
+
 pub(super) fn read_marker(parent: &OpenDirectory, name: &[u8]) -> Option<([u8; 64], Stamp)> {
-    const LENGTH: usize = HEADER.len() + 65;
-    if !name.ends_with(SUFFIX) && !name.ends_with(PREVIOUS_SUFFIX) {
+    if !marker_suffix(name) {
         return None;
     }
-    let file = parent.open_file(name).ok()?;
+    read_marker_file(&parent.open_file(name).ok()?, name)
+}
+
+/// Recognize only a complete managed marker on the already-open source.
+pub(crate) fn read_marker_file(file: &File, name: &[u8]) -> Option<([u8; 64], Stamp)> {
+    const LENGTH: usize = HEADER.len() + 65;
+    if !marker_suffix(name) {
+        return None;
+    }
     let before = stamp(&file.metadata().ok()?);
     if before.size != LENGTH as u64 {
         return None;
     }
     let mut data = [0; LENGTH];
-    (&file).read_exact(&mut data).ok()?;
+    file.read_exact_at(&mut data, 0).ok()?;
     if !data.starts_with(HEADER)
         || data.last() != Some(&b'\n')
         || before != stamp(&file.metadata().ok()?)
@@ -263,6 +276,9 @@ impl Folder {
                 continue;
             }
             let path = read_path(logical.field("path")?)?;
+            if self.volume().unrepresentable_path(&path) {
+                continue;
+            }
             if !parent_present(&root, &mut parents, &path[..path.len() - 1]) {
                 continue;
             }
@@ -306,7 +322,11 @@ impl Folder {
     }
 
     pub(super) fn wanted(&self, index: &Index, path: &[Vec<u8>]) -> bool {
-        if !self.preferences().selective {
+        Self::wanted_with_selection(index, path, self.preferences().selective)
+    }
+
+    pub(super) fn wanted_with_selection(index: &Index, path: &[Vec<u8>], selective: bool) -> bool {
+        if !selective {
             return true;
         }
         // A direct selection can override its parent's exclusion without
@@ -325,6 +345,175 @@ impl Folder {
 
     pub(crate) fn selected(&self, path: &[Vec<u8>]) -> bool {
         self.wanted(&self.index.lock().unwrap(), path)
+    }
+
+    /// Enter selective mode without evicting the files already synchronized.
+    /// Replace any previous selection rather than selecting directories, since a
+    /// directory selection would also download future, never-observed children.
+    pub(crate) fn seed_selection_from_observations(&self, preferences: &Preferences) -> Result<()> {
+        let mut index = self.index.lock().unwrap();
+        let root = OpenDirectory::root(&self.root)?;
+        let rules = IgnoreRules::read(&root)?;
+        let mut selected = std::collections::BTreeSet::new();
+        for record in index.entries.values() {
+            if record.stamp.is_none() {
+                continue;
+            }
+            let logical = self.key.logical(record.entry.field("main")?)?;
+            if logical.num("type")? != 1 || logical.num("state")? != 1 {
+                continue;
+            }
+            let path = read_path(logical.field("path")?)?;
+            if path.iter().all(|part| {
+                super::visible_name(part)
+                    && !(preferences.legacy_placeholders && part.ends_with(SUFFIX))
+            }) && !rules.excludes(&path)
+            {
+                selected.insert(path);
+            }
+        }
+        if index.selected != selected || !index.excluded.is_empty() {
+            let mut next = index.clone();
+            next.selected = selected;
+            next.excluded.clear();
+            self.update(&mut index, next)?;
+        }
+        Ok(())
+    }
+
+    /// Deselecting a directory evicts only its observed, unchanged regular
+    /// descendants. Commit the local absence before touching the disk, so a
+    /// crash after any unlink cannot publish a signed deletion on restart.
+    fn evict_directory(&self, index: &mut Index, path: &RelativePath) -> Result<()> {
+        let root = OpenDirectory::root(&self.root)?;
+        let identity = root.identity()?;
+        let preferences = self.preferences();
+        let rules = IgnoreRules::read(&root)?;
+        let mut next = index.clone();
+        next.selected
+            .retain(|candidate| !candidate.starts_with(path));
+        next.excluded.insert(path.clone());
+        let mut candidates = Vec::new();
+        for (wire, record) in &index.entries {
+            let Some(snapshot) = record.stamp else {
+                continue;
+            };
+            let logical = self.key.logical(record.entry.field("main")?)?;
+            if logical.num("type")? != 1 || logical.num("state")? != 1 {
+                continue;
+            }
+            let disk = read_path(logical.field("path")?)?;
+            if !disk.starts_with(path)
+                || !disk.iter().all(|part| {
+                    super::visible_name(part)
+                        && !(preferences.legacy_placeholders && part.ends_with(SUFFIX))
+                })
+                || rules.excludes(&disk)
+            {
+                continue;
+            }
+            // Missing parents or changed files are not eviction candidates.
+            let Ok((parent, name)) = self.parent(&disk, false) else {
+                continue;
+            };
+            let Some(status) = parent.status(name)? else {
+                continue;
+            };
+            if !status.is_file() || stamp(&status) != snapshot {
+                continue;
+            }
+            ensure!(
+                root.identity()? == OpenDirectory::root(&self.root)?.identity()?,
+                "shared root changed before directory eviction"
+            );
+            self.archive_existing(&parent, &disk, &status, "evict")?;
+            // Only clear local observations; retain the original signature.
+            let local = next
+                .entries
+                .get_mut(wire)
+                .context("missing eviction record")?;
+            local.stamp = None;
+            local.attribute_stamp = None;
+            local.info = None;
+            for (child, item) in next.entries.range_mut(wire.clone()..) {
+                if !child.starts_with(wire) {
+                    break;
+                }
+                if child.len() == wire.len() + 1 {
+                    item.attribute_stamp = None;
+                }
+            }
+            candidates.push((disk, snapshot));
+        }
+        ensure!(
+            identity == OpenDirectory::root(&self.root)?.identity()?,
+            "shared root changed before directory eviction"
+        );
+        self.update(index, next)?;
+        for (disk, snapshot) in candidates {
+            ensure!(
+                identity == OpenDirectory::root(&self.root)?.identity()?,
+                "shared root changed during directory eviction"
+            );
+            let Ok((parent, name)) = self.parent(&disk, false) else {
+                continue;
+            };
+            if !parent
+                .status(name)?
+                .is_some_and(|status| status.is_file() && stamp(&status) == snapshot)
+            {
+                // The original bytes may have been replaced by a local edit
+                // while the index was committed. Leave it for the next scan.
+                continue;
+            }
+            let backup = format!(".rustle-sync-{}.evicted", hex::encode(random::<12>()));
+            unix::renameat(&parent.0, OsStr::from_bytes(name), &parent.0, &backup)?;
+            let result = (|| -> Result<()> {
+                let staged = parent
+                    .status(backup.as_bytes())?
+                    .context("staged file missing")?;
+                ensure!(
+                    staged.is_file() && stamp(&staged).same_file_content(snapshot),
+                    "selected file changed during directory eviction"
+                );
+                ensure!(
+                    identity == OpenDirectory::root(&self.root)?.identity()?,
+                    "shared root changed during directory eviction"
+                );
+                let observed = stamp(&staged);
+                parent.0.sync_all()?;
+                ensure!(
+                    parent
+                        .status(backup.as_bytes())?
+                        .map(|status| stamp(&status))
+                        == Some(observed),
+                    "staged file changed during directory eviction"
+                );
+                parent.remove_file(backup.as_bytes())?;
+                parent.0.sync_all()?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                // Never clobber a newly created file. If it cannot be
+                // restored, keep the hidden backup for manual recovery.
+                if parent.status(backup.as_bytes()).ok().flatten().is_some() {
+                    if rename_file_noclobber(
+                        &parent.0,
+                        OsStr::new(&backup),
+                        &parent.0,
+                        OsStr::from_bytes(name),
+                    )
+                    .is_ok()
+                    {
+                        let _ = parent.0.sync_all();
+                    } else {
+                        log::warn!("Unable to restore staged eviction; backup retained");
+                    }
+                }
+                return Err(error);
+            }
+        }
+        self.placeholders(index, false)
     }
 
     pub(crate) fn select(&self, id: &str, download: bool, propagate: bool) -> Result<bool> {
@@ -352,6 +541,39 @@ impl Folder {
         let Some((wire, path, record, logical)) = matching else {
             return Ok(false);
         };
+        if !download && !propagate && logical.num("type")? == 2 {
+            self.evict_directory(&mut index, &path)?;
+            return Ok(true);
+        }
+        let removal_identity = if propagate {
+            ensure!(
+                !download && logical.num("type")? == 1 && record.stamp.is_some(),
+                "removal requires a complete observed regular file"
+            );
+            let root = OpenDirectory::root(&self.root)?;
+            let stored = self.stored.as_ref().context("missing persisted folder")?;
+            let store = crate::daemon::sqlite_store::SqliteStore::open(&stored.state)?;
+            let expected = RootIdentity::from_config(store.folder_config(&stored.id)?.as_ref())?;
+            let identity = root.root_identity()?;
+            ensure!(
+                expected.is_some_and(|prior| prior.accepts(identity)),
+                "shared root identity could not be verified"
+            );
+            ensure!(
+                !IgnoreRules::read(&root)?.excludes(&path),
+                "selected path is ignored"
+            );
+            ensure!(
+                !self
+                    .partial_sources(&index)?
+                    .iter()
+                    .any(|(partial, _)| partial == &wire),
+                "removal requires a complete observed file"
+            );
+            Some(identity)
+        } else {
+            None
+        };
         let mut next = index.clone();
         let mut moved = None;
         if download {
@@ -375,6 +597,14 @@ impl Folder {
                         &status,
                         if propagate { "delete" } else { "evict" },
                     )?;
+                    if propagate {
+                        ensure!(
+                            parent.status(name)?.is_some_and(
+                                |status| status.is_file() && stamp(&status) == snapshot
+                            ),
+                            "selected file changed before removal"
+                        );
+                    }
                     let mut entry = record.entry.clone();
                     if propagate {
                         let mut deleted = logical.clone();
@@ -409,16 +639,83 @@ impl Folder {
                 }
             }
         }
-        if let Err(error) = self.update(&mut index, next) {
+        let mut staged_stamp = None;
+        let result = (|| {
+            if propagate {
+                if let Some((parent, backup, _)) = &moved {
+                    let status = parent
+                        .status(backup.as_bytes())?
+                        .context("staged file is missing")?;
+                    ensure!(
+                        status.is_file()
+                            && record
+                                .stamp
+                                .is_some_and(|snapshot| stamp(&status).same_file_content(snapshot)),
+                        "selected file changed during removal"
+                    );
+                    ensure!(
+                        removal_identity == Some(OpenDirectory::root(&self.root)?.root_identity()?),
+                        "shared root identity changed during removal"
+                    );
+                    staged_stamp = Some(stamp(&status));
+                    parent.0.sync_all()?;
+                }
+            }
+            self.update(&mut index, next)
+        })();
+        if let Err(error) = result {
             if let Some((parent, backup, name)) = moved {
-                unix::renameat(&parent.0, &backup, &parent.0, OsStr::from_bytes(&name))?;
+                if propagate {
+                    // Do not overwrite a concurrently recreated file. If
+                    // restoration fails, retain the backup for recovery.
+                    if rename_file_noclobber(
+                        &parent.0,
+                        OsStr::new(&backup),
+                        &parent.0,
+                        OsStr::from_bytes(&name),
+                    )
+                    .is_ok()
+                    {
+                        let _ = parent.0.sync_all();
+                    } else {
+                        log::warn!("Unable to restore staged removal; backup retained");
+                    }
+                } else {
+                    unix::renameat(&parent.0, &backup, &parent.0, OsStr::from_bytes(&name))?;
+                }
             }
             return Err(error);
         }
         if let Some((parent, backup, _)) = moved {
-            parent.remove_file(backup.as_bytes())?;
+            if propagate {
+                let cleanup = (|| -> Result<()> {
+                    ensure!(
+                        staged_stamp.is_some()
+                            && parent
+                                .status(backup.as_bytes())?
+                                .map(|status| stamp(&status))
+                                == staged_stamp,
+                        "staged file changed during removal"
+                    );
+                    parent.remove_file(backup.as_bytes())?;
+                    parent.0.sync_all()?;
+                    Ok(())
+                })();
+                if cleanup.is_err() {
+                    log::warn!("Unable to clean up committed removal backup");
+                }
+            } else {
+                parent.remove_file(backup.as_bytes())?;
+            }
         }
-        self.placeholders(&index, false)?;
+        let markers = self.placeholders(&index, false);
+        if propagate {
+            if markers.is_err() {
+                log::warn!("Post-commit removal cleanup failed");
+            }
+        } else {
+            markers?;
+        }
         drop(index);
         if download && logical.num("type")? == 1 && logical.number_or("size", 0)? == 0 {
             self.apply_without_data(&record.entry)?;
@@ -426,10 +723,20 @@ impl Folder {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub(crate) fn index_unselected_batch(
         &self,
         entries: &[&Value],
         refresh_placeholders: bool,
+    ) -> Result<Vec<bool>> {
+        self.index_unselected_batch_with_remote_live(entries, refresh_placeholders, None)
+    }
+
+    pub(crate) fn index_unselected_batch_with_remote_live(
+        &self,
+        entries: &[&Value],
+        refresh_placeholders: bool,
+        remote_live: Option<&BTreeSet<RelativePath>>,
     ) -> Result<Vec<bool>> {
         let mut handled = vec![false; entries.len()];
         for (batch, result) in entries
@@ -438,7 +745,7 @@ impl Folder {
         {
             // Drop the index guard after each committed batch. Concurrent
             // management requests can change selection before the next one.
-            self.index_unselected_chunk(batch, result)?;
+            self.index_unselected_chunk(batch, result, remote_live)?;
         }
         if refresh_placeholders && handled.iter().any(|&handled| handled) {
             self.refresh_markers_if_needed()?;
@@ -446,11 +753,17 @@ impl Folder {
         Ok(handled)
     }
 
-    fn index_unselected_chunk(&self, entries: &[&Value], handled: &mut [bool]) -> Result<()> {
+    fn index_unselected_chunk(
+        &self,
+        entries: &[&Value],
+        handled: &mut [bool],
+        remote_live: Option<&BTreeSet<RelativePath>>,
+    ) -> Result<()> {
         let mut index = self.index.lock().unwrap();
         if !self.running() || !self.preferences().selective {
             return Ok(());
         }
+        self.verify_bound_root()?;
         let rules = if self.key.kind == b'F' {
             IgnoreRules::default()
         } else {
@@ -467,7 +780,8 @@ impl Folder {
                     }
                 }
             }
-            let Some(mut plan) = self.plan_with_rules(entry, &index, Some(&rules))? else {
+            let Some(mut plan) = self.plan_with_rules(entry, &index, Some(&rules), remote_live)?
+            else {
                 continue;
             };
             if self.wanted(&index, &plan.disk_path)

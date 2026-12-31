@@ -1,0 +1,34 @@
+name: Feature request
+description: Request a new capability or an extension to existing behavior
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to propose a new capability or extend existing behavior.
+        See [CONTRIBUTING.md](https://github.com/zhongkechen/rustle-sync/blob/master/CONTRIBUTING.md#github-issue-and-pr-labels) for auxiliary labels (`linux`/`macos`/`windows`, `rust`/`python`).
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem or goal
+      description: Describe the capability or extension needed and why it matters.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Outline the expected behavior, constraints, or compatibility requirements.
+    validations:
+      required: false
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Affected scope
+      description: Help maintainers add the matching auxiliary labels.
+      options:
+        - label: Rust implementation (`rust`)
+        - label: Python implementation (`python`)
+        - label: Linux (`linux`)
+        - label: macOS (`macos`)
+        - label: Windows (`windows`)

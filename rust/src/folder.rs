@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileTimes, Metadata, Permissions};
 use std::io::{self, Read, Write};
@@ -9,8 +9,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, Ordering},
-    Arc, Mutex, RwLock,
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+    Arc, Mutex, OnceLock, RwLock,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,14 +31,20 @@ mod archive;
 pub(crate) use archive::ArchiveDestinationExcluded;
 mod partial;
 mod posix_acl;
+mod staging;
+pub(crate) use staging::drain_local_staging;
 mod stored_index;
 pub(crate) use stored_index::StoredIndex;
+mod root_identity;
+pub(crate) use root_identity::RootIdentity;
 mod selective;
 mod streams;
+mod volume;
+pub(crate) use volume::VolumeBehavior;
 
 pub(crate) use partial::{next_partial_data, stage_name, verified_range, Pieces};
-pub(crate) use selective::Preferences;
-use streams::StreamRules;
+pub(crate) use selective::{read_marker_file, Preferences};
+pub(crate) use streams::StreamRules;
 
 pub(crate) fn now() -> i64 {
     SystemTime::now()
@@ -72,6 +78,59 @@ pub(crate) fn visible_name(name: &[u8]) -> bool {
         && !name.starts_with(b".rustle-sync-")
         && !name.ends_with(b".!sync")
         && !name.ends_with(b".bts")
+}
+
+fn live_logical_path(folder: &Folder, record: &Record) -> Result<Option<RelativePath>> {
+    let logical = folder.key.logical(record.entry.field("main")?)?;
+    if logical.num("state")? != 1 {
+        return Ok(None);
+    }
+    Ok(Some(read_path(logical.field("path")?)?))
+}
+
+fn preserve_wire_path(
+    disk_path: &[Vec<u8>],
+    live_paths: &[RelativePath],
+    volume: VolumeBehavior,
+) -> RelativePath {
+    let mut mapped = Vec::new();
+    for (depth, part) in disk_path.iter().enumerate() {
+        if live_paths
+            .iter()
+            .any(|path| path.len() > depth && path[..depth] == mapped && path[depth] == *part)
+        {
+            mapped.push(part.clone());
+            continue;
+        }
+        let preserved = live_paths.iter().find_map(|path| {
+            (path.len() > depth
+                && path[..depth] == mapped
+                && volume.normalization_only(&path[depth], part))
+            .then(|| path[depth].clone())
+        });
+        mapped.push(preserved.unwrap_or_else(|| part.clone()));
+    }
+    mapped
+}
+
+fn equivalent_live_path(
+    path: &[Vec<u8>],
+    live_paths: &[RelativePath],
+    volume: VolumeBehavior,
+) -> Option<RelativePath> {
+    live_paths.iter().find_map(|candidate| {
+        (candidate.len() == path.len()
+            && candidate != path
+            && candidate
+                .iter()
+                .zip(path.iter())
+                .all(|(left, right)| volume.equivalent(left, right))
+            && candidate
+                .iter()
+                .zip(path.iter())
+                .any(|(left, right)| !volume.normalization_only(left, right)))
+        .then(|| candidate.clone())
+    })
 }
 
 fn share_file_location<'a>(root: &Path, path: &'a [Vec<u8>]) -> Result<(OpenDirectory, &'a [u8])> {
@@ -247,6 +306,25 @@ struct Index {
 }
 
 impl Index {
+    fn rebase_device(&mut self, old: u64, new: u64) {
+        let map_stamp = |stamp: &mut Stamp| {
+            if stamp.dev == old {
+                stamp.dev = new;
+            }
+        };
+        for record in self.entries.values_mut() {
+            if let Some(stamp) = &mut record.stamp {
+                map_stamp(stamp);
+            }
+            if let Some(stamp) = &mut record.attribute_stamp {
+                stamp.rebase_device(old, new);
+            }
+        }
+        for stamp in self.migration_baselines.values_mut() {
+            map_stamp(stamp);
+        }
+    }
+
     fn save(&self, file: &Path) -> Result<()> {
         let entries = self
             .entries
@@ -488,7 +566,9 @@ pub(crate) struct Tree {
     pub(crate) entries: BTreeMap<RelativePath, Value>,
     root: Node,
     digest_size: usize,
-    partials: BTreeMap<RelativePath, Vec<bool>>,
+    pub(crate) partials: BTreeMap<RelativePath, Vec<bool>>,
+    pub(crate) unselected: BTreeSet<RelativePath>,
+    availability: OnceLock<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Tree {
@@ -507,11 +587,37 @@ impl Tree {
             root,
             digest_size: key.digest_size(),
             partials: BTreeMap::new(),
+            unselected: BTreeSet::new(),
+            availability: OnceLock::new(),
         })
     }
 
     pub(crate) fn root(&self) -> &[u8] {
         &self.root.hash
+    }
+
+    pub(crate) fn subtree_hash(&self, path: &[Vec<u8>]) -> Option<&[u8]> {
+        let mut node = &self.root;
+        for name in path {
+            node = node.children.get(name)?;
+        }
+        Some(&node.hash)
+    }
+
+    pub(crate) fn leaf_hash(&self, path: &[Vec<u8>]) -> Option<&[u8]> {
+        let mut node = &self.root;
+        for name in path {
+            node = node.children.get(name)?;
+        }
+        node.leaf.as_deref()
+    }
+
+    pub(crate) fn remaining_children(&self, path: &[Vec<u8>], offset: usize) -> usize {
+        let mut node = Some(&self.root);
+        for name in path {
+            node = node.and_then(|node| node.children.get(name));
+        }
+        node.map_or(0, |node| node.children.len().saturating_sub(offset))
     }
 
     pub(crate) fn node(&self, path: &[Vec<u8>], offset: usize, limit: usize) -> Value {
@@ -538,7 +644,26 @@ impl Tree {
         ])
     }
 
-    pub(crate) fn availability(&self, key: &ShareKey) -> Result<(Vec<u8>, Vec<u8>)> {
+    pub(crate) fn entries_under<'a>(
+        &'a self,
+        prefix: &'a RelativePath,
+    ) -> impl Iterator<Item = (&'a RelativePath, &'a Value)> {
+        self.entries
+            .range(prefix.clone()..)
+            .take_while(move |(path, _)| path.starts_with(prefix))
+    }
+
+    pub(crate) fn availability(&self, key: &ShareKey) -> Result<(&[u8], &[u8])> {
+        ensure!(
+            key.digest_size() == self.digest_size,
+            "tree hash algorithm mismatch"
+        );
+        // A Tree is a snapshot: its entries and partial bitmaps are finalized
+        // before publication. Folder::tree invalidates the snapshot when its
+        // index or observations change, including evictions and read-only edits.
+        if let Some((digest, bits)) = self.availability.get() {
+            return Ok((digest, bits));
+        }
         let mut bits = Vec::with_capacity(self.entries.len());
         for (path, entry) in &self.entries {
             let main = entry.field("main")?;
@@ -555,7 +680,14 @@ impl Tree {
                 bits.extend(u32::try_from(count)?.to_le_bytes());
                 bits.extend(&key.hash(&bitmap)[..4]);
             } else {
-                bits.push(if complete { 1 } else { 2 });
+                // The v4 unselected state is independent of the signed main.
+                bits.push(if complete {
+                    1
+                } else if self.unselected.contains(path) {
+                    8
+                } else {
+                    2
+                });
             }
         }
         let digest = if bits.is_empty() {
@@ -563,6 +695,7 @@ impl Tree {
         } else {
             key.hash(&[self.root(), &bits].concat())
         };
+        let (digest, bits) = self.availability.get_or_init(|| (digest, bits));
         Ok((digest, bits))
     }
 }
@@ -578,9 +711,33 @@ impl std::fmt::Display for RootUnavailable {
 
 impl std::error::Error for RootUnavailable {}
 
+pub(crate) const NO_CLOBBER_UNSUPPORTED: &str =
+    "destination volume cannot safely install a file without overwriting";
+
+#[derive(Debug)]
+struct NoClobberUnsupported(rustix::io::Errno);
+
+impl std::fmt::Display for NoClobberUnsupported {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{NO_CLOBBER_UNSUPPORTED}: {}", self.0)
+    }
+}
+
+impl std::error::Error for NoClobberUnsupported {}
+
+fn no_clobber_unsupported(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .is_some_and(|inner| inner.is::<NoClobberUnsupported>())
+    })
+}
+
 #[derive(PartialEq, Eq)]
 struct TreeCacheKey {
     generation: u64,
+    selective: bool,
     acl_hash: Option<[u8; 20]>,
     ignore_symlinks: bool,
     ignore_digest: Option<[u8; 20]>,
@@ -604,20 +761,36 @@ pub(super) struct PlaceholderState {
 // Bound peer metadata work per index critical section and SQLite transaction.
 const INDEX_IMPORT_BATCH: usize = 128;
 
+#[derive(Clone)]
+pub(crate) struct AvailabilityCheckpoint {
+    root: Vec<u8>,
+    pub(crate) remote: Vec<u8>,
+    pub(crate) settled: Option<Vec<u8>>,
+    pub(crate) advertised: bool,
+}
+
 pub(crate) struct Folder {
     pub(crate) root: PathBuf,
     pub(crate) key: ShareKey,
     pub(crate) active: AtomicBool,
     pub(crate) last_sync: AtomicI64,
+    sync_hint: AtomicU64,
     extended_attributes: bool,
     posix_fs_acl_mode: u8,
     prefs: RwLock<Preferences>,
     cli_cache: Option<PathBuf>,
     peer: PeerId,
     index: Mutex<Index>,
+    published_recovery: Mutex<Option<u64>>,
     stored: Option<StoredIndex>,
     tree_cache: Mutex<Option<CachedTree>>,
+    peer_availability: Mutex<VecDeque<(PeerId, AvailabilityCheckpoint)>>,
     placeholder_state: Mutex<Option<PlaceholderState>>,
+    locked_files: Mutex<BTreeMap<RelativePath, i32>>,
+    volume_override: Mutex<Option<VolumeBehavior>>,
+    volume_cache: Mutex<Option<VolumeBehavior>>,
+    name_conflicts: Mutex<BTreeMap<RelativePath, String>>,
+    install_errors: Mutex<BTreeSet<RelativePath>>,
 }
 
 struct ApplyPlan {
@@ -626,9 +799,11 @@ struct ApplyPlan {
     entry: Value,
     logical: Value,
     initial: Option<Stamp>,
+    rename_from: Option<Vec<u8>>,
+    conflict: Option<String>,
 }
 
-pub(crate) struct Incoming(ApplyPlan);
+pub(crate) struct Incoming(ApplyPlan, Option<Arc<BTreeSet<RelativePath>>>);
 
 impl Incoming {
     pub(crate) fn baseline(&self) -> Option<Stamp> {
@@ -658,15 +833,23 @@ impl Folder {
             key,
             active: AtomicBool::new(true),
             last_sync: AtomicI64::new(0),
+            sync_hint: AtomicU64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
             posix_fs_acl_mode: 0,
             cli_cache: Some(storage),
             peer,
             index,
+            published_recovery: Mutex::new(None),
             stored: None,
             tree_cache: Mutex::new(None),
+            peer_availability: Mutex::new(VecDeque::new()),
             placeholder_state: Mutex::new(None),
+            locked_files: Mutex::new(BTreeMap::new()),
+            volume_override: Mutex::new(None),
+            volume_cache: Mutex::new(None),
+            name_conflicts: Mutex::new(BTreeMap::new()),
+            install_errors: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -685,21 +868,90 @@ impl Folder {
             key,
             active: AtomicBool::new(true),
             last_sync: AtomicI64::new(0),
+            sync_hint: AtomicU64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
             posix_fs_acl_mode: 0,
             cli_cache: None,
             peer,
             index,
+            published_recovery: Mutex::new(None),
             stored: Some(stored),
             tree_cache: Mutex::new(None),
+            peer_availability: Mutex::new(VecDeque::new()),
             placeholder_state: Mutex::new(None),
+            locked_files: Mutex::new(BTreeMap::new()),
+            volume_override: Mutex::new(None),
+            volume_cache: Mutex::new(None),
+            name_conflicts: Mutex::new(BTreeMap::new()),
+            install_errors: Mutex::new(BTreeSet::new()),
         })
     }
 
     pub(crate) fn with_posix_acl_mode(mut self, mode: u8) -> Self {
         self.posix_fs_acl_mode = if self.key.kind == b'F' { 0 } else { mode };
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_volume_behavior(self, volume: VolumeBehavior) -> Self {
+        *self.volume_override.lock().unwrap() = Some(volume);
+        *self.volume_cache.lock().unwrap() = Some(volume);
+        self
+    }
+
+    pub(crate) fn volume(&self) -> VolumeBehavior {
+        if let Some(volume) = *self.volume_override.lock().unwrap() {
+            return volume;
+        }
+        let mut cache = self.volume_cache.lock().unwrap();
+        if let Some(volume) = *cache {
+            return volume;
+        }
+        let volume = volume::detect_volume(&self.root);
+        *cache = Some(volume);
+        volume
+    }
+
+    pub(crate) fn name_conflict_message(&self) -> Option<String> {
+        self.name_conflicts.lock().unwrap().values().next().cloned()
+    }
+
+    pub(crate) fn install_error_message(&self) -> Option<&'static str> {
+        (!self.install_errors.lock().unwrap().is_empty()).then_some(NO_CLOBBER_UNSUPPORTED)
+    }
+
+    fn observe_install_error(
+        &self,
+        path: &RelativePath,
+        error: Option<&anyhow::Error>,
+        completed: bool,
+    ) {
+        let mut failures = self.install_errors.lock().unwrap();
+        if error.is_some_and(no_clobber_unsupported) {
+            // Keep a bounded set of blocked paths. Successful unrelated
+            // transfers and routine peer disconnects must not hide this error.
+            if failures.len() >= 1000 && !failures.contains(path) {
+                failures.pop_first();
+            }
+            failures.insert(path.clone());
+        } else if completed {
+            failures.remove(path);
+        }
+    }
+
+    fn remember_conflict(&self, path: RelativePath, message: String) {
+        self.name_conflicts.lock().unwrap().insert(path, message);
+    }
+
+    fn clear_conflict(&self, path: &RelativePath) {
+        self.name_conflicts.lock().unwrap().remove(path);
+    }
+
+    fn visible_on_volume(&self, path: &[Vec<u8>]) -> bool {
+        let volume = self.volume();
+        path.iter()
+            .all(|part| visible_name(part) && !volume.reserved_alias(part))
     }
 
     pub(crate) fn reset_local_observations(&self) {
@@ -773,6 +1025,18 @@ impl Folder {
 
     pub(crate) fn set_preferences(&self, prefs: Preferences) {
         *self.prefs.write().unwrap() = prefs;
+        self.notify_sync();
+    }
+
+    pub(crate) fn notify_sync(&self) {
+        self.sync_hint.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn sync_revision(&self) -> (u64, u64) {
+        (
+            self.index.lock().unwrap().generation,
+            self.sync_hint.load(Ordering::Acquire),
+        )
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -788,7 +1052,8 @@ impl Folder {
     pub(crate) fn credential(&self) -> Credential {
         Credential {
             password: self.key.password.clone(),
-            encrypted: self.key.encrypted(),
+            encryption_key: self.key.encryption,
+            ciphertext_only: self.key.kind == b'F',
         }
     }
 
@@ -867,8 +1132,162 @@ impl Folder {
         self.stored.as_ref().map(|stored| stored.id.as_str())
     }
 
+    /// A bound root must be verified before advertising the current index.
+    /// A changed runtime device is only accepted after scan atomically rebases it.
+    pub(crate) fn verify_bound_root(&self) -> Result<()> {
+        if let Some(stored) = &self.stored {
+            let store = crate::daemon::sqlite_store::SqliteStore::open(&stored.state)?;
+            let config = store.folder_config(&stored.id)?;
+            if config
+                .as_ref()
+                .and_then(|value| value.get("service"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                return Ok(());
+            }
+            let expected = RootIdentity::from_config(config.as_ref()).context(RootUnavailable)?;
+            if let Some(expected) = expected {
+                let current = OpenDirectory::root(&self.root)
+                    .context(RootUnavailable)?
+                    .root_identity()?;
+                ensure!(
+                    current.pair == expected.pair && expected.accepts(current),
+                    RootUnavailable
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn scan(&self) -> Result<()> {
         self.scan_with_attribute_query(|file, name| unix::fgetxattr_query(file, name))
+    }
+
+    /// A read-only peer poll only needs index-driven marker updates. The
+    /// ordinary scan (background, watcher or explicit rescan) still performs
+    /// a full repair regardless of generation for removed/colliding markers.
+    pub(crate) fn scan_for_reconcile(&self) -> Result<()> {
+        if self.key.can_write() {
+            self.scan()
+        } else if self.running() {
+            if self.stored.is_some() {
+                self.verify_readonly_root(&mut self.index.lock().unwrap())?;
+            }
+            self.refresh_markers_if_needed()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn verify_readonly_root(&self, index: &mut Index) -> Result<RootIdentity> {
+        let stored = self
+            .stored
+            .as_ref()
+            .context("missing persisted share registration")?;
+        let mut store = crate::daemon::sqlite_store::SqliteStore::open(&stored.state)?;
+        let root = OpenDirectory::root(&self.root).context(RootUnavailable)?;
+        let mut identity = root.root_identity()?;
+        let expected = RootIdentity::from_config(store.folder_config(&stored.id)?.as_ref())
+            .context(RootUnavailable)?;
+        ensure!(
+            expected.is_none_or(|prior| prior.accepts(identity)),
+            RootUnavailable
+        );
+        if expected.is_none() {
+            let mut witness = !index
+                .entries
+                .values()
+                .any(|record| record.stamp.is_some() || record.attribute_stamp.is_some());
+            for (path, record) in &index.entries {
+                let Some(stamp) = record.stamp else { continue };
+                let main = record.entry.field("main")?;
+                if main.num("state")? != 1 {
+                    continue;
+                }
+                let disk = if self.key.kind == b'F' {
+                    crate::decrypt::portable::wire_source(path, main)?
+                } else {
+                    read_path(self.key.logical(main)?.field("path")?)?
+                };
+                if share_file_status(&self.root, &disk)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|status| {
+                        let status = status.to_stamp();
+                        status.dev == identity.pair[0]
+                            && status.dev == stamp.dev
+                            && status.ino == stamp.ino
+                    })
+                {
+                    witness = true;
+                    break;
+                }
+            }
+            ensure!(
+                witness
+                    && OpenDirectory::root(&self.root)
+                        .context(RootUnavailable)?
+                        .root_identity()?
+                        == identity,
+                RootUnavailable
+            );
+        }
+        if expected != Some(identity)
+            || (identity.marker.is_none() && stored.id.parse::<i64>().is_ok())
+        {
+            ensure!(
+                OpenDirectory::root(&self.root)
+                    .context(RootUnavailable)?
+                    .root_identity()?
+                    == identity,
+                RootUnavailable
+            );
+            identity = root_identity::ensure_marker(&root, identity, &self.key.share, &stored.id)
+                .context(RootUnavailable)?;
+            ensure!(
+                OpenDirectory::root(&self.root)
+                    .context(RootUnavailable)?
+                    .root_identity()?
+                    == identity,
+                RootUnavailable
+            );
+            store.bind_root_identity(&stored.id, identity)?;
+            if let Some((old, new)) = expected.and_then(|prior| prior.renumbering(identity)) {
+                index.rebase_device(old, new);
+            }
+        }
+        Ok(identity)
+    }
+
+    fn publish_recovery(&self, index: &mut Index, identity: RootIdentity) -> Result<()> {
+        let Some(public) = index.public.as_ref() else {
+            return Ok(());
+        };
+        let mut previous = self.published_recovery.lock().unwrap();
+        if index.entries.is_empty()
+            || *previous == Some(index.generation)
+            || index.entries.values().any(|record| {
+                record.entry.get("main").and_then(|main| main.get("state")) == Some(&int(1))
+                    && record.stamp.is_none()
+                    && record.attribute_stamp.is_none()
+            })
+            || !self.partial_sources(index)?.is_empty()
+        {
+            return Ok(());
+        }
+        crate::decrypt::portable::publish(
+            &self.root,
+            &self.key,
+            public,
+            identity,
+            index
+                .entries
+                .iter()
+                .map(|(path, record)| (path, &record.entry, record.info.as_ref())),
+        )?;
+        *previous = Some(index.generation);
+        Ok(())
     }
 
     fn scan_with_attribute_query(
@@ -880,25 +1299,58 @@ impl Folder {
         }
         let mut index = self.index.lock().unwrap();
         if !self.key.can_write() {
+            let identity = if self.stored.is_some() {
+                Some(self.verify_readonly_root(&mut index)?)
+            } else {
+                None
+            };
+            if self.key.kind == b'F' {
+                // Recover warnings from the signed index even when the
+                // writer is unavailable after restart.
+                let volume = self.volume();
+                for (wire, record) in &index.entries {
+                    if record.entry.field("main")?.num("state")? == 1 {
+                        if let Some(message) = volume.encrypted_name_error(wire) {
+                            self.remember_conflict(wire.clone(), message);
+                        }
+                    }
+                }
+                if let Some(identity) = identity {
+                    if let Err(error) = self.publish_recovery(&mut index, identity) {
+                        log::warn!("Could not publish portable F recovery generation: {error}");
+                    }
+                }
+            }
             return self.reconcile_scan_markers(&index);
         }
         let root = OpenDirectory::root(&self.root).context(RootUnavailable)?;
-        let identity = root.identity()?;
-        let store = self
+        let identity = root.root_identity()?;
+        let mut store = self
             .stored
             .as_ref()
             .map(|stored| crate::daemon::sqlite_store::SqliteStore::open(&stored.state))
             .transpose()?;
-        let expected = match (&store, self.registration_id()) {
-            (Some(store), Some(id)) => store
-                .folder_config(id)?
-                .and_then(|config| config.get("root_identity").cloned())
-                .map(serde_json::from_value::<[u64; 2]>)
-                .transpose()?,
+        let mut expected = match (&store, self.registration_id()) {
+            (Some(store), Some(id)) => RootIdentity::from_config(store.folder_config(id)?.as_ref())
+                .context(RootUnavailable)?,
             _ => None,
         };
-        if expected.is_some_and(|previous| previous != identity) {
+        if expected.is_some_and(|previous| !previous.accepts(identity)) {
             return Err(RootUnavailable.into());
+        }
+        if let Some((old, new)) = expected.and_then(|prior| prior.renumbering(identity)) {
+            ensure!(
+                OpenDirectory::root(&self.root)
+                    .context(RootUnavailable)?
+                    .root_identity()?
+                    == identity,
+                RootUnavailable
+            );
+            if let (Some(store), Some(id)) = (&mut store, self.registration_id()) {
+                store.bind_root_identity(id, identity)?;
+                index.rebase_device(old, new);
+                expected = Some(identity);
+            }
         }
         let rules = IgnoreRules::read(&root)?;
         let streams = self.stream_rules(&root)?;
@@ -908,10 +1360,19 @@ impl Folder {
             folder: self,
             index: &index,
             present: BTreeSet::new(),
+            present_disk: BTreeSet::new(),
             changes: BTreeMap::new(),
-            root_dev: identity[0],
+            root_dev: identity.pair[0],
             root_witness: false,
+            volume: VolumeBehavior::default(),
+            live_paths: Vec::new(),
         };
+        scan.volume = self.volume();
+        scan.live_paths = index
+            .entries
+            .values()
+            .filter_map(|record| live_logical_path(self, record).ok().flatten())
+            .collect();
         scan.walk(&root, &mut Vec::new())?;
         if store.is_some()
             && expected.is_none()
@@ -934,12 +1395,36 @@ impl Folder {
             let is_attribute = logical.num("type")? == 5;
             if rules.excludes(&path)
                 || logical.num("state")? != 1
+                || self.name_conflicts.lock().unwrap().contains_key(wire)
+                || self.name_conflicts.lock().unwrap().contains_key(&path)
                 || (is_attribute
                     && (!streams.includes(path.last().context("attribute name is missing")?)
                         || rules.excludes(&path[..path.len() - 1])
                         || !streams::confirms_attribute_absence(&root, &path, &query)?))
             {
                 continue;
+            }
+            if let Some(actual) = scan.actual_disk_path(&path) {
+                if actual == path
+                    || actual
+                        .iter()
+                        .zip(path.iter())
+                        .all(|(left, right)| scan.volume.normalization_only(left, right))
+                {
+                    continue;
+                }
+                if equivalent_live_path(&path, &scan.live_paths, scan.volume).is_some()
+                    && scan.present_disk.iter().any(|present| {
+                        present != &path
+                            && present.len() == path.len()
+                            && present
+                                .iter()
+                                .zip(path.iter())
+                                .all(|(left, right)| scan.volume.equivalent(left, right))
+                    })
+                {
+                    continue;
+                }
             }
             self.version(&mut logical, Some(record), now())?;
             logical.put("state", int(2));
@@ -955,14 +1440,28 @@ impl Folder {
         }
         if OpenDirectory::root(&self.root)
             .context(RootUnavailable)?
-            .identity()?
+            .root_identity()?
             != identity
         {
             return Err(RootUnavailable.into());
         }
-        if expected.is_none() {
+        if expected != Some(identity)
+            || (identity.marker.is_none()
+                && self
+                    .registration_id()
+                    .is_some_and(|id| id.parse::<i64>().is_ok()))
+        {
             if let (Some(mut store), Some(id)) = (store, self.registration_id()) {
-                store.bind_root_identity(id, identity)?;
+                let bound = root_identity::ensure_marker(&root, identity, &self.key.share, id)
+                    .context(RootUnavailable)?;
+                ensure!(
+                    OpenDirectory::root(&self.root)
+                        .context(RootUnavailable)?
+                        .root_identity()?
+                        == bound,
+                    RootUnavailable
+                );
+                store.bind_root_identity(id, bound)?;
             }
         }
         if !scan.changes.is_empty() {
@@ -1013,10 +1512,122 @@ impl Folder {
         }
     }
 
+    pub(crate) fn availability_checkpoint(
+        &self,
+        peer: PeerId,
+        root: &[u8],
+    ) -> Option<AvailabilityCheckpoint> {
+        let mut cache = self.peer_availability.lock().unwrap();
+        let i = cache.iter().position(|(id, _)| *id == peer)?;
+        if cache[i].1.root == root {
+            Some(cache[i].1.clone())
+        } else {
+            cache.remove(i);
+            None
+        }
+    }
+
+    pub(crate) fn remember_availability(
+        &self,
+        peer: PeerId,
+        root: Vec<u8>,
+        remote: Vec<u8>,
+        settled: Option<Vec<u8>>,
+        advertised: bool,
+    ) {
+        let mut cache = self.peer_availability.lock().unwrap();
+        cache.retain(|(id, _)| *id != peer);
+        if cache.len() == 64 {
+            cache.pop_front();
+        }
+        cache.push_back((
+            peer,
+            AvailabilityCheckpoint {
+                root,
+                remote,
+                settled,
+                advertised,
+            },
+        ));
+    }
+
+    /// A same-root checkpoint cannot hide a newly selected or missing file.
+    pub(crate) fn selective_idle(&self, tree: &Tree) -> Result<bool> {
+        let index = self.index.lock().unwrap();
+        if !self.preferences().selective {
+            return Ok(false);
+        }
+        if index.selected.is_empty() {
+            return Ok(true);
+        }
+        // Plain wire paths are the logical byte paths. Every wanted path
+        // must descend from a selected prefix; limit the search to their
+        // ordered map ranges. Keep the existing logical scan for encrypted
+        // paths, rather than depending on canonical re-encryption of remote
+        // path names.
+        let candidates: Box<dyn Iterator<Item = (&RelativePath, &Value)>> =
+            if self.key.encryption.is_none() {
+                let mut covered: Option<&RelativePath> = None;
+                Box::new(
+                    index
+                        .selected
+                        .iter()
+                        .filter(move |prefix| {
+                            let prefix = *prefix;
+                            if covered.is_some_and(|prior| prefix.starts_with(prior)) {
+                                return false;
+                            }
+                            covered = Some(prefix);
+                            true
+                        })
+                        .flat_map(|prefix| tree.entries_under(prefix)),
+                )
+            } else {
+                Box::new(tree.entries.iter())
+            };
+        for (path, entry) in candidates {
+            let main = entry.field("main")?;
+            if main.num("state")? != 1 {
+                continue;
+            }
+            let logical = self.key.logical(main)?;
+            let disk_path = read_path(logical.field("path")?)?;
+            if !self.wanted(&index, &disk_path) {
+                continue;
+            }
+            let kind = logical.num("type")?;
+            if matches!(kind, 1 | 5)
+                && entry.number_or("have", 0)? < main.number_or("npieces", 0)?
+            {
+                return Ok(false);
+            }
+            if kind == 5 {
+                // Tree construction already checks local attribute availability.
+                continue;
+            }
+            let Some(record) = index.entries.get(path).filter(|item| item.stamp.is_some()) else {
+                return Ok(false);
+            };
+            let (parent, name) = match self.parent(&disk_path, false) {
+                Ok(value) => value,
+                Err(error) if missing_parent(&error) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            let Some(status) = parent.status(name)? else {
+                return Ok(false);
+            };
+            if !self.matches_observation(record, &parent, name, &status)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn tree(&self) -> Result<Arc<Tree>> {
         let index = self.index.lock().unwrap();
         let dir = OpenDirectory::root(&self.root)?;
-        let ignore_symlinks = self.preferences().ignore_symlinks;
+        let preferences = self.preferences();
+        let ignore_symlinks = preferences.ignore_symlinks;
         let ignore_digest = if self.key.kind == b'F' {
             None
         } else {
@@ -1031,6 +1642,7 @@ impl Folder {
         let had_partials = !partial_sources.is_empty();
         let key = TreeCacheKey {
             generation: index.generation,
+            selective: preferences.selective,
             acl_hash: self.key.advanced.as_ref().map(|key| key.hash()),
             ignore_symlinks,
             ignore_digest,
@@ -1067,6 +1679,7 @@ impl Folder {
         };
         let streams = self.stream_rules(&dir)?;
         let mut entries = BTreeMap::new();
+        let mut unselected = BTreeSet::new();
         let mut ro_checked = Vec::new();
         let mut has_live_attributes = false;
         for (path, item) in &index.entries {
@@ -1083,7 +1696,13 @@ impl Folder {
                 continue;
             }
             let disk_path = read_path(logical.field("path")?)?;
-            let is_attribute = logical.num("type")? == 5;
+            let ciphertext_stream = logical.num("type")? == 5 && self.key.kind == b'F';
+            let is_attribute = logical.num("type")? == 5 && !ciphertext_stream;
+            let observed_path = if ciphertext_stream {
+                crate::crypto::ciphertext_stream_path(path)
+            } else {
+                disk_path.clone()
+            };
             if !rules.excludes(&disk_path)
                 && (!is_attribute
                     || streams.includes(disk_path.last().context("attribute name is missing")?))
@@ -1099,23 +1718,30 @@ impl Folder {
                     entry.put("have", int(0));
                 } else if !self.key.can_write() && entry.number_or("have", 0)? > 0 {
                     let actual = self
-                        .parent(&disk_path, false)
+                        .parent(&observed_path, false)
                         .and_then(|(parent, name)| {
                             parent.status(name)?.as_ref().map_or(Ok(false), |status| {
                                 self.matches_observation(item, &parent, name, status)
                             })
                         })
                         .unwrap_or(false);
-                    ro_checked.push((path.clone(), disk_path, actual));
+                    ro_checked.push((path.clone(), observed_path, actual));
                     if !actual {
                         entry.put("have", int(0));
                     }
+                }
+                if logical.num("state")? == 1
+                    && matches!(logical.num("type")?, 1 | 5)
+                    && logical.number_or("npieces", 0)? > 0
+                    && !Self::wanted_with_selection(&index, &disk_path, preferences.selective)
+                {
+                    unselected.insert(path.clone());
                 }
                 entries.insert(path.clone(), entry);
             }
         }
         let mut partials = BTreeMap::new();
-        for (path, source) in partial_sources {
+        for (path, mut source) in partial_sources {
             let logical = self.key.logical(source.entry.field("main")?)?;
             let disk_path = read_path(logical.field("path")?)?;
             if rules.excludes(&disk_path) || !source.have.iter().any(|present| *present) {
@@ -1126,12 +1752,19 @@ impl Folder {
                     continue;
                 }
             }
-            partials.insert(path.clone(), source.have);
+            if Self::wanted_with_selection(&index, &disk_path, preferences.selective) {
+                unselected.remove(&path);
+                partials.insert(path.clone(), source.have);
+            } else {
+                unselected.insert(path.clone());
+                source.entry.put("have", int(0));
+            }
             entries.insert(path, source.entry);
         }
         let cacheable = !had_partials && !has_live_attributes;
         let mut tree = Tree::new(entries, &self.key)?;
         tree.partials = partials;
+        tree.unselected = unselected;
         let tree = Arc::new(tree);
         *self.tree_cache.lock().unwrap() = cacheable.then(|| CachedTree {
             key,
@@ -1144,6 +1777,7 @@ impl Folder {
     pub(crate) fn upload(&self, path: &RelativePath, signature: &[u8]) -> Result<Upload> {
         let index = self.index.lock().unwrap();
         ensure!(self.active.load(Ordering::Acquire), "folder is unavailable");
+        self.verify_bound_root()?;
         let Some(record) = index
             .entries
             .get(path)
@@ -1156,6 +1790,12 @@ impl Folder {
                     candidate == path && source.entry.data("sig").ok() == Some(signature)
                 })
                 .context("requested file version is unavailable")?;
+            let logical = self.key.logical(source.entry.field("main")?)?;
+            let disk_path = read_path(logical.field("path")?)?;
+            ensure!(
+                self.wanted(&index, &disk_path),
+                "requested file version is unavailable"
+            );
             return Upload::partial(
                 source.stage,
                 source.marker,
@@ -1167,9 +1807,14 @@ impl Folder {
         };
         let logical = self.key.logical(record.entry.field("main")?)?;
         let path = read_path(logical.field("path")?)?;
-        if logical.num("type")? == 5 {
-            return self.attribute_upload(&path, record);
-        }
+        let path = if logical.num("type")? == 5 {
+            if self.key.kind != b'F' {
+                return self.attribute_upload(&path, record);
+            }
+            crate::crypto::ciphertext_stream_path(&path)
+        } else {
+            path
+        };
         let expected = record.stamp.context("file version is unavailable")?;
         let (parent, name) = self.parent(&path, false)?;
         let file = parent.open_file(name)?;
@@ -1239,15 +1884,12 @@ impl Folder {
         Ok(prior == current)
     }
 
-    fn plan(&self, entry: &Value, index: &Index) -> Result<Option<ApplyPlan>> {
-        self.plan_with_rules(entry, index, None)
-    }
-
-    pub(super) fn plan_with_rules(
+    fn plan_with_rules(
         &self,
         entry: &Value,
         index: &Index,
         preloaded_rules: Option<&IgnoreRules>,
+        remote_live: Option<&BTreeSet<RelativePath>>,
     ) -> Result<Option<ApplyPlan>> {
         if let Some(advanced) = &self.key.advanced {
             advanced.verify(entry)?;
@@ -1256,11 +1898,19 @@ impl Folder {
         let wire_path = entry_path(entry, &self.key)?;
         let logical = self.key.logical(main)?;
         let disk_path = read_path(logical.field("path")?)?;
+        let volume = self.volume();
+        let length_error = if self.key.kind == b'F' {
+            volume.encrypted_name_error(&disk_path)
+        } else {
+            None
+        };
+        let unrepresentable = length_error.is_some() || volume.unrepresentable_path(&disk_path);
         if !self.running()
-            || !disk_path.iter().all(|part| visible_name(part))
+            || !self.visible_on_volume(&disk_path)
             || logical.num("type")? == 5
             || (logical.num("type")? == 3 && self.preferences().ignore_symlinks)
-            || (logical.num("type")? == 3
+            || (!unrepresentable
+                && logical.num("type")? == 3
                 && logical.num("state")? == 1
                 && !safe_share_symlink(&self.root, &disk_path, logical.data("link")?)?)
         {
@@ -1284,8 +1934,10 @@ impl Folder {
         }
         let previous = index.entries.get(&wire_path);
         let read_only = !self.key.can_write();
+        let conflict_recorded = self.name_conflicts.lock().unwrap().contains_key(&disk_path);
         let can_restore = if let Some(previous) = previous {
-            (read_only || previous.stamp.is_none())
+            !conflict_recorded
+                && (read_only || previous.stamp.is_none())
                 && logical.num("state")? == 1
                 && self.wanted(index, &disk_path)
                 && entry.data("sig")? == previous.entry.data("sig")?
@@ -1297,13 +1949,83 @@ impl Folder {
                 return Ok(None);
             }
         }
+        if unrepresentable {
+            let conflict = (logical.num("state")? == 1).then(|| {
+                length_error.unwrap_or_else(|| volume::unrepresentable_message(&disk_path))
+            });
+            return Ok(Some(ApplyPlan {
+                wire_path,
+                disk_path,
+                entry: entry.clone(),
+                logical,
+                initial: None,
+                rename_from: None,
+                conflict,
+            }));
+        }
         self.remove_owned_marker(&disk_path)?;
+        let mut rename_from = None;
+        let mut rename_existing = None;
+        let mut conflict = None;
+        let lookup_name = disk_path.last().cloned();
+        let parent_dir = volume::parent_directory(&self.root, &disk_path);
+        let actual = lookup_name
+            .as_ref()
+            .and_then(|name| volume::actual_name(&parent_dir, name, volume));
+        if let (Some(actual_name), Some(wanted)) = (actual.as_ref(), lookup_name.as_ref()) {
+            if actual_name != wanted {
+                let mut existing = disk_path.clone();
+                *existing.last_mut().unwrap() = actual_name.clone();
+                let local_existing_live = index.entries.values().any(|record| {
+                    live_logical_path(self, record)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|path| path == existing)
+                });
+                let remote_existing_live = {
+                    remote_live.is_none_or(|live| {
+                        live.iter().any(|path| {
+                            path != &disk_path
+                                && (path == &existing
+                                    || path.len() == existing.len()
+                                        && path
+                                            .iter()
+                                            .zip(existing.iter())
+                                            .all(|(left, right)| volume.equivalent(left, right)))
+                        })
+                    })
+                };
+                if logical.num("state")? == 1 && local_existing_live && remote_live.is_none() {
+                    // A completed local partial has no offering peer's live
+                    // names. Wait for reconciliation rather than permanently
+                    // recording a conflict from missing evidence.
+                    return Ok(None);
+                }
+                if logical.num("state")? == 1 && local_existing_live && remote_existing_live {
+                    conflict = Some(volume::conflict_message(&disk_path, &existing));
+                } else if logical.num("state")? == 1
+                    && !volume.normalization_only(actual_name, wanted)
+                {
+                    rename_from = Some(actual_name.clone());
+                    rename_existing = Some(existing);
+                }
+            }
+        }
+        let expected_record = rename_existing
+            .as_ref()
+            .and_then(|existing| index.entries.get(&self.key.wire_path(existing)))
+            .or(previous);
         let (status, previous_matches) = match self.parent(&disk_path, false) {
             Ok((parent, name)) => {
-                let status = parent.status(name)?;
-                let matches = match (previous, status.as_ref()) {
+                let status_name = actual.as_deref().unwrap_or(name);
+                let status = if conflict.is_some() {
+                    None
+                } else {
+                    parent.status(status_name)?
+                };
+                let matches = match (expected_record, status.as_ref()) {
                     (Some(record), Some(status)) => {
-                        self.matches_observation(record, &parent, name, status)?
+                        self.matches_observation(record, &parent, status_name, status)?
                     }
                     _ => false,
                 };
@@ -1323,12 +2045,13 @@ impl Folder {
                 return Ok(None);
             }
         }
-        let matches_expected = if previous.and_then(|record| record.stamp).is_some() {
+        let matches_expected = if expected_record.and_then(|record| record.stamp).is_some() {
             previous_matches
         } else {
             initial == baseline
         };
-        if (!read_only || initial.is_some() && !self.preferences().overwrite)
+        if conflict.is_none()
+            && (!read_only || initial.is_some() && !self.preferences().overwrite)
             && !matches_expected
             && !status.as_ref().is_some_and(EntryMeta::is_dir)
         {
@@ -1340,6 +2063,8 @@ impl Folder {
             entry: entry.clone(),
             logical,
             initial,
+            rename_from,
+            conflict,
         }))
     }
 
@@ -1398,6 +2123,9 @@ impl Folder {
                 .logical(record.entry.field("main")?)?
                 .field("path")?,
         )?;
+        if self.key.kind == b'F' && self.volume().encrypted_name_error(&disk).is_some() {
+            return Ok(false);
+        }
         let (parent, name) = self.parent(&disk, false)?;
         parent.status(name)?.as_ref().map_or(Ok(false), |status| {
             self.matches_observation(record, &parent, name, status)
@@ -1405,15 +2133,83 @@ impl Folder {
     }
 
     pub(crate) fn begin(&self, entry: &Value) -> Result<Option<Incoming>> {
-        let index = self.index.lock().unwrap();
-        Ok(self.plan(entry, &index)?.map(Incoming))
+        self.begin_with_remote_live(entry, None)
     }
 
-    pub(crate) fn finish(
+    pub(crate) fn begin_with_remote_live(
         &self,
-        Incoming(mut plan): Incoming,
+        entry: &Value,
+        remote_live: Option<Arc<BTreeSet<RelativePath>>>,
+    ) -> Result<Option<Incoming>> {
+        let mut index = self.index.lock().unwrap();
+        let Some(plan) = self.plan_with_rules(entry, &index, None, remote_live.as_deref())? else {
+            return Ok(None);
+        };
+        if let Some(message) = plan.conflict.clone() {
+            self.remember_conflict(plan.disk_path.clone(), message);
+            self.record(&mut index, plan, None, None)?;
+            return Ok(None);
+        }
+        // Keep the exact offering peer's immutable snapshot through download
+        // and commit; neither a background scan nor other peer can replace it.
+        Ok(Some(Incoming(plan, remote_live)))
+    }
+
+    pub(crate) fn locked_files(&self, limit: usize) -> Vec<(RelativePath, i32)> {
+        self.locked_files
+            .lock()
+            .unwrap()
+            .iter()
+            .take(limit)
+            .map(|(path, errno)| (path.clone(), *errno))
+            .collect()
+    }
+
+    fn observe_lock(&self, path: RelativePath, error: Option<&anyhow::Error>, completed: bool) {
+        let busy = error.and_then(|error| {
+            error.chain().find_map(|cause| {
+                let code = cause
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error)
+                    .or_else(|| {
+                        cause
+                            .downcast_ref::<rustix::io::Errno>()
+                            .map(|err| err.raw_os_error())
+                    });
+                code.filter(|code| matches!(*code, libc::EBUSY | libc::ETXTBSY))
+            })
+        });
+        let mut locks = self.locked_files.lock().unwrap();
+        if let Some(code) = busy {
+            if locks.len() >= 1000 && !locks.contains_key(&path) {
+                locks.pop_first();
+            }
+            locks.insert(path, code);
+        } else if completed {
+            locks.remove(&path);
+        }
+    }
+
+    pub(crate) fn finish<G>(
+        &self,
+        incoming: Incoming,
         info: Value,
         cache: &Pieces,
+        commit: impl FnOnce() -> Result<G>,
+    ) -> Result<bool> {
+        let path = incoming.0.disk_path.clone();
+        let result = self.finish_inner(incoming, info, cache, commit);
+        self.observe_install_error(&path, result.as_ref().err(), matches!(result, Ok(true)));
+        self.observe_lock(path, result.as_ref().err(), matches!(result, Ok(true)));
+        result
+    }
+
+    fn finish_inner<G>(
+        &self,
+        Incoming(mut plan, remote_live): Incoming,
+        info: Value,
+        cache: &Pieces,
+        commit: impl FnOnce() -> Result<G>,
     ) -> Result<bool> {
         let (opened_parent, _) = self.parent(&plan.disk_path, true)?;
         let mut temporary = opened_parent.create_temp(".rustle-sync-")?;
@@ -1431,9 +2227,27 @@ impl Folder {
         let owner = posix_acl::resolve(&plan.logical, self.posix_fs_acl_mode)?;
         metadata(temporary.as_file(), &plan.logical, false, owner.as_ref())?;
         temporary.as_file().sync_all()?;
+        // Assembly and its fsync can be long. Serialize only the actual
+        // destination/index commit with the daemon's pause policy.
+        let _commit = commit()?;
         let mut index = self.index.lock().unwrap();
-        if !self.current(&plan, &index)? {
+        self.verify_bound_root()?;
+        if !self.current(&plan, &index, remote_live.as_deref())? {
             return Ok(false);
+        }
+        if let Some(message) = plan.conflict.clone() {
+            self.remember_conflict(plan.disk_path.clone(), message);
+            self.record(&mut index, plan, None, Some(info))?;
+            return Ok(true);
+        }
+        if let Some(from) = plan.rename_from.clone() {
+            let (parent, name) = self.parent(&plan.disk_path, false)?;
+            unix::renameat(
+                &parent.0,
+                OsStr::from_bytes(&from),
+                &parent.0,
+                OsStr::from_bytes(name),
+            )?;
         }
         let (parent, name) = self.parent(&plan.disk_path, false)?;
         let opened = stamp(&opened_parent.0.metadata()?);
@@ -1458,10 +2272,19 @@ impl Folder {
         Ok(true)
     }
 
-    fn current(&self, plan: &ApplyPlan, index: &Index) -> Result<bool> {
+    fn current(
+        &self,
+        plan: &ApplyPlan,
+        index: &Index,
+        remote_live: Option<&BTreeSet<RelativePath>>,
+    ) -> Result<bool> {
         Ok(self
-            .plan(&plan.entry, index)?
-            .is_some_and(|current| current.initial == plan.initial))
+            .plan_with_rules(&plan.entry, index, None, remote_live)?
+            .is_some_and(|current| {
+                current.initial == plan.initial
+                    && current.rename_from == plan.rename_from
+                    && current.conflict == plan.conflict
+            }))
     }
 
     fn record(
@@ -1497,6 +2320,7 @@ impl Folder {
             return Ok(0);
         }
         let mut index = self.index.lock().unwrap();
+        self.verify_bound_root()?;
         let mut changes = Vec::new();
         let mut paths = BTreeSet::new();
         let mut affected = Vec::new();
@@ -1532,7 +2356,7 @@ impl Folder {
                     break;
                 }
             }
-            match self.plan_with_rules(entry, &index, rules.as_ref()) {
+            match self.plan_with_rules(entry, &index, rules.as_ref(), None) {
                 Ok(None) => {}
                 Ok(Some(plan)) if plan.initial.is_none() => {
                     affected.push(plan.disk_path);
@@ -1556,7 +2380,9 @@ impl Folder {
         for path in affected {
             // The file is absent and its signed record is now a tombstone.
             // Only its owned placeholder needs to be removed.
+            self.clear_conflict(&path);
             self.remove_deleted_placeholder(&path);
+            self.observe_install_error(&path, None, true);
         }
         Ok(consumed)
     }
@@ -1609,20 +2435,79 @@ impl Folder {
     }
 
     pub(crate) fn apply_without_data(&self, entry: &Value) -> Result<()> {
-        self.apply_without_data_inner(entry, true)
+        self.apply_without_data_inner(entry, true, None)
     }
 
-    pub(crate) fn apply_without_data_deferred(&self, entry: &Value) -> Result<()> {
-        self.apply_without_data_inner(entry, false)
+    pub(crate) fn apply_without_data_deferred(
+        &self,
+        entry: &Value,
+        remote_live: &BTreeSet<RelativePath>,
+    ) -> Result<()> {
+        self.apply_without_data_inner(entry, false, Some(remote_live))
     }
 
-    fn apply_without_data_inner(&self, entry: &Value, refresh_placeholders: bool) -> Result<()> {
+    fn apply_without_data_inner(
+        &self,
+        entry: &Value,
+        refresh_placeholders: bool,
+        remote_live: Option<&BTreeSet<RelativePath>>,
+    ) -> Result<()> {
         let mut index = self.index.lock().unwrap();
-        let Some(plan) = self.plan(entry, &index)? else {
+        let Some(plan) = self.plan_with_rules(entry, &index, None, remote_live)? else {
             return Ok(());
         };
+        let path = plan.disk_path.clone();
+        let result = self.apply_without_data_tracked(&mut index, plan, refresh_placeholders);
+        self.observe_install_error(&path, result.as_ref().err(), matches!(result, Ok(true)));
+        self.observe_lock(path, result.as_ref().err(), matches!(result, Ok(true)));
+        result.map(|_| ())
+    }
+
+    fn apply_without_data_tracked(
+        &self,
+        index: &mut Index,
+        mut plan: ApplyPlan,
+        refresh_placeholders: bool,
+    ) -> Result<bool> {
+        self.verify_bound_root()?;
         let deleted = plan.logical.num("state")? == 2;
         let kind = plan.logical.num("type")?;
+        if let Some(message) = plan.conflict.clone() {
+            self.remember_conflict(plan.disk_path.clone(), message);
+            self.record(index, plan, None, None)?;
+            return Ok(true);
+        }
+        if deleted
+            && (self.volume().unrepresentable_path(&plan.disk_path)
+                || self.key.kind == b'F'
+                    && self
+                        .volume()
+                        .encrypted_name_error(&plan.disk_path)
+                        .is_some())
+        {
+            self.clear_conflict(&plan.disk_path);
+            self.record(index, plan, None, None)?;
+            return Ok(true);
+        }
+        if let Some(from) = plan.rename_from.clone() {
+            let (parent, name) = self.parent(&plan.disk_path, false)?;
+            unix::renameat(
+                &parent.0,
+                OsStr::from_bytes(&from),
+                &parent.0,
+                OsStr::from_bytes(name),
+            )?;
+            if let Some(after) = parent.status(name)?.as_ref().map(stamp) {
+                if plan
+                    .initial
+                    .is_some_and(|before| before.same_file_content(after))
+                {
+                    plan.initial = Some(after);
+                }
+            }
+        } else {
+            self.clear_conflict(&plan.disk_path);
+        }
         let owner = if !deleted && matches!(kind, 1 | 2) {
             posix_acl::resolve(&plan.logical, self.posix_fs_acl_mode)?
         } else {
@@ -1631,7 +2516,7 @@ impl Folder {
         let (parent, name) = match self.parent(&plan.disk_path, !deleted) {
             Ok(location) => location,
             Err(error) if deleted && missing_parent(&error) => {
-                return self.record(&mut index, plan, None, None)
+                return self.record(index, plan, None, None).map(|_| true)
             }
             Err(error) => return Err(error),
         };
@@ -1643,7 +2528,7 @@ impl Folder {
                 "destination changed during symlink install"
             );
             if !safe_share_symlink(&self.root, &plan.disk_path, plan.logical.data("link")?)? {
-                return Ok(());
+                return Ok(false);
             }
         }
         if let Some(status) = &status {
@@ -1655,17 +2540,30 @@ impl Folder {
             )?;
         }
         if deleted {
-            if let Some(status) = status {
-                let flags = if status.is_dir() {
-                    unix::AtFlags::REMOVEDIR
-                } else {
-                    unix::AtFlags::empty()
-                };
-                unix::unlinkat(&parent.0, name_os, flags)?;
+            let volume = self.volume();
+            let parent_dir = volume::parent_directory(&self.root, &plan.disk_path);
+            let actual = volume::actual_name(&parent_dir, name, volume);
+            let same_spelling = actual
+                .as_ref()
+                .is_some_and(|actual| actual == name || volume.normalization_only(actual, name));
+            if same_spelling {
+                if let Some(status) = status {
+                    let flags = if status.is_dir() {
+                        unix::AtFlags::REMOVEDIR
+                    } else {
+                        unix::AtFlags::empty()
+                    };
+                    unix::unlinkat(
+                        &parent.0,
+                        OsStr::from_bytes(actual.as_ref().unwrap()),
+                        flags,
+                    )?;
+                }
             }
         } else if kind == 2 {
             if owner.is_some() && !status.as_ref().is_some_and(EntryMeta::is_dir) {
                 // Validate ownership on a private directory before replacing a local file.
+                let _staging = staging::gate().enter()?;
                 let staged = format!(".rustle-sync-{}.tmp", hex::encode(random::<12>()));
                 ensure!(
                     parent.reserve_private_child(staged.as_bytes())?,
@@ -1716,6 +2614,7 @@ impl Folder {
                 Ok(())
             };
             if kind == 3 {
+                let _staging = staging::gate().enter()?;
                 remove_dir()?;
                 let staged = format!(".rustle-sync-{}.tmp", hex::encode(random::<12>()));
                 unix::symlinkat(
@@ -1756,11 +2655,11 @@ impl Folder {
         } else {
             parent.status(name)?.as_ref().map(stamp)
         };
-        self.record(&mut index, plan, current, None)?;
+        self.record(index, plan, current, None)?;
         if refresh_placeholders {
-            self.placeholders(&index, false)?;
+            self.placeholders(index, false)?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1776,6 +2675,21 @@ pub(super) fn sync_file_digest(root: &OpenDirectory, name: &[u8]) -> Result<Opti
     file.take(65537).read_to_end(&mut content)?;
     ensure!(content.len() <= 65536, "sync rule file exceeds 64 KiB");
     Ok(Some(crate::crypto::sha1(&[&content])))
+}
+
+fn next_write_times(previous: Option<&Value>, peer: &PeerId) -> i64 {
+    match previous {
+        Some(entry)
+            if entry.number_or("state", 0).ok() == Some(1)
+                && entry.data("owner").ok() == Some(peer.as_slice()) =>
+        {
+            match entry.get("write_times") {
+                Some(Value::Int(value)) if (1..=3).contains(value) => (value % 3) + 1,
+                _ => 1,
+            }
+        }
+        _ => 1,
+    }
 }
 
 fn missing_parent(error: &anyhow::Error) -> bool {
@@ -1829,9 +2743,9 @@ fn metadata(
 }
 
 fn modification_time(file: &File, logical: &Value) -> Result<()> {
-    // A POSIX directory manifest can carry only the version timestamp.
+    // Directory manifests can carry the modification time as the version timestamp.
     let mtime = logical.get("mtime").or_else(|| {
-        if logical.get("type") == Some(&int(2)) && posix_acl_mode(logical).is_some() {
+        if logical.get("type") == Some(&int(2)) {
             logical.get("time")
         } else {
             None
@@ -1860,9 +2774,17 @@ impl OpenDirectory {
         ))
     }
 
-    fn identity(&self) -> Result<[u64; 2]> {
+    pub(crate) fn identity(&self) -> Result<[u64; 2]> {
         let metadata = self.0.metadata().context(RootUnavailable)?;
         Ok([metadata.dev(), metadata.ino()])
+    }
+
+    pub(crate) fn root_identity(&self) -> Result<RootIdentity> {
+        RootIdentity::observe(&self.0).context(RootUnavailable)
+    }
+
+    pub(crate) fn sync_all(&self) -> Result<()> {
+        Ok(self.0.sync_all()?)
     }
 
     pub(crate) fn child(&self, name: &[u8], create: bool) -> Result<Self> {
@@ -1908,6 +2830,10 @@ impl OpenDirectory {
     }
 
     pub(crate) fn read_dir(&self) -> Result<Vec<Vec<u8>>> {
+        self.read_dir_bounded(usize::MAX)
+    }
+
+    pub(crate) fn read_dir_bounded(&self, limit: usize) -> Result<Vec<Vec<u8>>> {
         let fd = unix::openat(
             &self.0,
             ".",
@@ -1919,6 +2845,7 @@ impl OpenDirectory {
             let entry = entry?;
             let name = entry.file_name().to_bytes();
             if name != b"." && name != b".." {
+                ensure!(names.len() < limit, "directory inventory exceeds limit");
                 names.push(name.to_vec());
             }
         }
@@ -1933,6 +2860,7 @@ impl OpenDirectory {
         ) {
             Ok(stat) => Ok(Some(EntryMeta(stat))),
             Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(error) if error.raw_os_error() == libc::EILSEQ => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
@@ -1947,6 +2875,15 @@ impl OpenDirectory {
     }
 
     pub(crate) fn create_temp(&self, prefix: &str) -> Result<DirTempFile> {
+        self.create_temp_with_gate(prefix, staging::gate())
+    }
+
+    fn create_temp_with_gate(
+        &self,
+        prefix: &str,
+        gate: &Arc<staging::StagingGate>,
+    ) -> Result<DirTempFile> {
+        let lease = gate.enter()?;
         let dir = self.0.try_clone()?.into();
         for _ in 0..16 {
             let name = OsString::from(format!("{prefix}{}.tmp", hex::encode(random::<12>())));
@@ -1962,6 +2899,7 @@ impl OpenDirectory {
                         name,
                         file: Some(File::from(fd)),
                         persisted: false,
+                        _staging: lease,
                     });
                 }
                 Err(rustix::io::Errno::EXIST) => continue,
@@ -2005,6 +2943,69 @@ pub(crate) struct DirTempFile {
     name: OsString,
     file: Option<File>,
     persisted: bool,
+    // Dropped only after our Drop impl removes an uncommitted inode.
+    _staging: staging::StagingLease,
+}
+
+/// Publish a fully prepared entry without replacing any existing name.
+/// Exclusive rename works on filesystems without hard links (e.g. exFAT on
+/// implementations supporting RENAME_EXCL/RENAME_NOREPLACE). Older kernels
+/// or volumes may only support linkat. Never use a check-then-rename fallback.
+fn rename_file_noclobber(
+    source_dir: &impl std::os::fd::AsFd,
+    source: &OsStr,
+    target_dir: &impl std::os::fd::AsFd,
+    target: &OsStr,
+) -> io::Result<()> {
+    use rustix::io::Errno;
+    match unix::renameat_with(
+        source_dir,
+        source,
+        target_dir,
+        target,
+        unix::RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => return Ok(()),
+        Err(error)
+            if [
+                Errno::INVAL,
+                Errno::NOTSUP,
+                Errno::OPNOTSUPP,
+                Errno::NOSYS,
+                Errno::PERM,
+            ]
+            .contains(&error) => {}
+        Err(error) => return Err(error.into()),
+    }
+    match unix::linkat(
+        source_dir,
+        source,
+        target_dir,
+        target,
+        unix::AtFlags::empty(),
+    ) {
+        Ok(()) => {
+            let _ = unix::unlinkat(source_dir, source, unix::AtFlags::empty());
+            Ok(())
+        }
+        Err(error)
+            if [
+                Errno::INVAL,
+                Errno::NOTSUP,
+                Errno::OPNOTSUPP,
+                Errno::NOSYS,
+                Errno::PERM,
+                Errno::MLINK,
+            ]
+            .contains(&error) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                NoClobberUnsupported(error),
+            ))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 impl DirTempFile {
@@ -2033,22 +3034,12 @@ impl DirTempFile {
         target: &[u8],
     ) -> std::result::Result<File, DirPersistError> {
         let target = OsStr::from_bytes(target);
-        match unix::linkat(
-            &self.dir,
-            &self.name,
-            &target_dir.0,
-            target,
-            unix::AtFlags::empty(),
-        ) {
+        match rename_file_noclobber(&self.dir, &self.name, &target_dir.0, target) {
             Ok(()) => {
-                let _ = unix::unlinkat(&self.dir, &self.name, unix::AtFlags::empty());
                 self.persisted = true;
                 Ok(self.file.take().expect("temporary file active"))
             }
-            Err(error) => Err(DirPersistError {
-                file: self,
-                error: io::Error::from(error),
-            }),
+            Err(error) => Err(DirPersistError { file: self, error }),
         }
     }
 }
@@ -2116,15 +3107,18 @@ struct Scan<'a> {
     folder: &'a Folder,
     index: &'a Index,
     present: BTreeSet<RelativePath>,
+    present_disk: BTreeSet<RelativePath>,
     changes: BTreeMap<RelativePath, Record>,
     root_dev: u64,
     root_witness: bool,
+    volume: VolumeBehavior,
+    live_paths: Vec<RelativePath>,
 }
 
 impl Scan<'_> {
     fn walk(&mut self, dir: &OpenDirectory, prefix: &mut RelativePath) -> Result<()> {
         for name in dir.read_dir()? {
-            if !visible_name(&name) {
+            if !visible_name(&name) || self.volume.reserved_alias(&name) {
                 continue;
             }
             prefix.push(name.clone());
@@ -2134,6 +3128,17 @@ impl Scan<'_> {
             prefix.pop();
         }
         Ok(())
+    }
+
+    fn actual_disk_path(&self, path: &[Vec<u8>]) -> Option<RelativePath> {
+        let mut actual = Vec::new();
+        let mut directory = self.folder.root.clone();
+        for part in path {
+            let name = volume::actual_name(&directory, part, self.volume)?;
+            directory.push(OsStr::from_bytes(&name));
+            actual.push(name);
+        }
+        Some(actual)
     }
 
     fn observe(&mut self, dir: &OpenDirectory, path: &mut RelativePath, name: &[u8]) -> Result<()> {
@@ -2146,8 +3151,10 @@ impl Scan<'_> {
         {
             return Ok(());
         }
-        let wire = self.folder.key.wire_path(path);
+        let mapped = preserve_wire_path(path, &self.live_paths, self.volume);
+        let wire = self.folder.key.wire_path(&mapped);
         self.present.insert(wire.clone());
+        self.present_disk.insert(mapped.clone());
         if status.is_symlink() && self.folder.preferences().ignore_symlinks {
             return Ok(());
         }
@@ -2181,17 +3188,24 @@ impl Scan<'_> {
                 return Ok(());
             }
         }
+        let write_times = match previous {
+            Some(record) => {
+                let old = self.folder.key.logical(record.entry.field("main")?)?;
+                next_write_times(Some(&old), &self.folder.peer)
+            }
+            None => 1,
+        };
         let mut main = dict([
-            ("path", path_value(path)),
+            ("path", path_value(&mapped)),
             ("state", int(1)),
-            ("write_times", int(1)),
+            ("write_times", Value::Int(write_times)),
         ]);
         self.folder.version(&mut main, previous, status.mtime())?;
         let mut info = None;
         if status.is_symlink() {
             let target = dir.read_link(name)?;
             if !matches!(
-                safe_share_symlink(&self.folder.root, path, &target),
+                safe_share_symlink(&self.folder.root, &mapped, &target),
                 Ok(true)
             ) {
                 return Ok(());
@@ -2365,6 +3379,128 @@ pub(crate) fn display_path(path: RelativePath) -> String {
 }
 
 #[cfg(test)]
+mod noclobber_tests {
+    use super::*;
+
+    #[test]
+    fn graceful_shutdown_drains_uncommitted_local_staging() -> Result<()> {
+        // Isolate admission state from all other tests. A real failed
+        // no-clobber install retains its private temporary file inside
+        // DirPersistError until the worker unwinds.
+        let gate = Arc::new(staging::StagingGate::default());
+        let temp = tempfile::tempdir()?;
+        let root = OpenDirectory::root(temp.path())?;
+        root.save(b"existing", b"local bytes")?;
+        let mut staged = root.create_temp_with_gate(".rustle-sync-", &gate)?;
+        staged.write_all(b"remote data")?;
+        let blocked = staged.persist_noclobber(&root, b"existing").unwrap_err();
+        assert_eq!(blocked.error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(root.read_dir()?.len(), 2);
+
+        gate.close();
+        assert!(root.create_temp_with_gate(".rustle-sync-", &gate).is_err());
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let drain = Arc::clone(&gate);
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            drain.wait_drained();
+            finished.send(()).unwrap();
+        });
+        waiting.recv_timeout(Duration::from_secs(2))?;
+        assert_eq!(
+            done.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        drop(blocked);
+        done.recv_timeout(Duration::from_secs(2))?;
+        worker.join().unwrap();
+        assert_eq!(root.read_dir()?, vec![b"existing".to_vec()]);
+        assert_eq!(fs::read(temp.path().join("existing"))?, b"local bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_volume_error_survives_unrelated_success() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let key = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            key,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?;
+        let parent = OpenDirectory::root(&root)?;
+        let temporary = parent.create_temp(".rustle-sync-")?;
+        // Exercise the same error wrapper and source chain as persist_noclobber.
+        let error = anyhow::Error::new(DirPersistError {
+            file: temporary,
+            error: io::Error::new(
+                io::ErrorKind::Unsupported,
+                NoClobberUnsupported(rustix::io::Errno::NOTSUP),
+            ),
+        });
+        let blocked = vec![b"blocked".to_vec()];
+        folder.observe_install_error(&blocked, Some(&error), false);
+        assert_eq!(folder.install_error_message(), Some(NO_CLOBBER_UNSUPPORTED));
+        folder.observe_install_error(&vec![b"unrelated".to_vec()], None, true);
+        assert_eq!(folder.install_error_message(), Some(NO_CLOBBER_UNSUPPORTED));
+        drop(error);
+        assert!(parent.read_dir()?.is_empty());
+        folder.observe_install_error(&blocked, None, true);
+        assert_eq!(folder.install_error_message(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn no_clobber_keeps_concurrent_local_file_and_cleans_temporary() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let parent = OpenDirectory::root(directory.path())?;
+        let mut temporary = parent.create_temp(".rustle-sync-")?;
+        temporary.write_all(b"incoming")?;
+        temporary.as_file().sync_all()?;
+        fs::write(directory.path().join("target"), b"local edit")?;
+
+        let error = temporary.persist_noclobber(&parent, b"target").unwrap_err();
+        assert_eq!(error.error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(directory.path().join("target"))?, b"local edit");
+        drop(error);
+        assert_eq!(parent.read_dir()?, vec![b"target".to_vec()]);
+        Ok(())
+    }
+
+    #[test]
+    fn canceled_staging_leaves_no_final_or_temporary_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let parent = OpenDirectory::root(directory.path())?;
+        {
+            let mut temporary = parent.create_temp(".rustle-sync-")?;
+            temporary.write_all(b"partial")?;
+            assert!(!directory.path().join("target").exists());
+        }
+        assert!(parent.read_dir()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn no_clobber_publishes_complete_regular_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let parent = OpenDirectory::root(directory.path())?;
+        let mut temporary = parent.create_temp(".rustle-sync-")?;
+        temporary.write_all(b"incoming")?;
+        temporary.as_file().sync_all()?;
+        temporary.persist_noclobber(&parent, b"target")?;
+        assert_eq!(fs::read(directory.path().join("target"))?, b"incoming");
+        assert_eq!(parent.read_dir()?, vec![b"target".to_vec()]);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod version_order_tests {
     use super::*;
 
@@ -2418,6 +3554,94 @@ mod version_order_tests {
         let mut entry = key.sign(main)?;
         entry.put("have", int(have));
         Ok(entry)
+    }
+
+    #[test]
+    fn busy_file_diagnostics_bound_observations_and_clear_on_completion() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let folder = Folder::new(
+            root,
+            ShareKey::generate(Some(2), None)?,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?;
+        let path = vec![b"busy".to_vec()];
+        let denied: anyhow::Error = io::Error::from_raw_os_error(libc::EACCES).into();
+        folder.observe_lock(path.clone(), Some(&denied), false);
+        assert!(folder.locked_files(1000).is_empty());
+        let busy: anyhow::Error = io::Error::from_raw_os_error(libc::EBUSY).into();
+        folder.observe_lock(path.clone(), Some(&busy), false);
+        assert_eq!(folder.locked_files(1000), vec![(path.clone(), libc::EBUSY)]);
+        folder.observe_lock(path.clone(), None, false);
+        assert_eq!(folder.locked_files(1000).len(), 1);
+        folder.observe_lock(path, None, true);
+        assert!(folder.locked_files(1000).is_empty());
+        for n in 0..1001 {
+            folder.observe_lock(vec![format!("{n:04}").into_bytes()], Some(&busy), false);
+        }
+        assert_eq!(folder.locked_files(1001).len(), 1000);
+        assert_eq!(folder.locked_files(5).len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn time_only_signed_directory_mtime_survives_child_install() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.read_key())?,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_posix_acl_mode(0);
+        let public = rw.signer.as_ref().unwrap().verifying_key();
+        let expected = 1_700_005_000;
+        let directory = root.join("nested");
+        let installed_time = || fs::metadata(&directory)?.modified();
+        for (name, mtime) in [
+            (b"nested".as_slice(), None),
+            (b"explicit".as_slice(), Some(0)),
+        ] {
+            let entry = signed_file(&rw, &[name], 0, 0)?;
+            let mut main = entry.field("main")?.clone();
+            main.put("type", int(2));
+            main.put("time", int(expected));
+            main.put("perm", int(0o755));
+            if let Some(mtime) = mtime {
+                main.put("mtime", int(mtime));
+            }
+            let entry = rw.sign(main)?;
+            folder.key.verify_entry(Some(&public), &entry)?;
+            folder.apply_without_data(&entry)?;
+            assert_eq!(
+                fs::metadata(root.join(OsStr::from_bytes(name)))?.modified()?,
+                UNIX_EPOCH + Duration::from_secs(mtime.unwrap_or(expected) as u64),
+            );
+        }
+        let child = signed_file(&rw, &[b"nested", b"child.txt"], 0, 0)?;
+        folder.key.verify_entry(Some(&public), &child)?;
+        folder.apply_without_data(&child)?;
+        let signed_time = UNIX_EPOCH + Duration::from_secs(expected as u64);
+        assert!(root.join("nested/child.txt").is_file());
+        assert_ne!(installed_time()?, signed_time);
+        folder.restore_indexed_parent_mtime(&[b"nested".to_vec(), b"child.txt".to_vec()])?;
+        assert_eq!(installed_time()?, signed_time);
+
+        // A regular file with only a version timestamp still has no mtime override.
+        let file = File::open(root.join("nested/child.txt"))?;
+        let before = file.metadata()?.modified()?;
+        modification_time(&file, &dict([("type", int(1)), ("time", int(expected))]))?;
+        assert_eq!(file.metadata()?.modified()?, before);
+        Ok(())
     }
 
     #[test]
@@ -2593,7 +3817,7 @@ mod version_order_tests {
                 .context("expected replacement stage")?;
             cached.metadata(&entry, &info, &folder.key)?;
             cached.put(0, payload)?;
-            assert!(folder.finish(incoming, info, &cached)?);
+            assert!(folder.finish(incoming, info, &cached, || Ok(()))?);
             cached.clear()?;
             let target = root.join("empty.txt");
             assert_eq!(fs::read(&target)?, payload);
@@ -2602,6 +3826,67 @@ mod version_order_tests {
                 perm as u32
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn paused_download_commit_keeps_previous_file_and_verified_stage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("share");
+        fs::create_dir_all(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let ro = ShareKey::parse(&rw.read_key())?;
+        let folder = Folder::new(
+            root.clone(),
+            ro,
+            dir.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?;
+        let public = rw.signer.as_ref().unwrap().verifying_key();
+        let target = root.join("replacement.txt");
+        let old = signed_file(&rw, &[b"replacement.txt"], 0, 0)?;
+        folder.key.verify_entry(Some(&public), &old)?;
+        folder.apply_without_data(&old)?;
+        let payload = b"verified but not yet installed";
+        let source = NamedTempFile::new_in(dir.path())?;
+        fs::write(source.path(), payload)?;
+        let info = make_info(source.as_file(), stamp(&source.as_file().metadata()?), &rw)?;
+        let entry = signed_file(&rw, &[b"replacement.txt"], payload.len(), 1)?;
+        let mut main = entry.field("main")?.clone();
+        main.put("hash", bytes(content_hash(&info, &rw)?));
+        main.put("otime", int(2));
+        let entry = rw.sign(main)?;
+        folder.key.verify_entry(Some(&public), &entry)?;
+        let incoming = folder.begin(&entry)?.context("expected replacement")?;
+        let cached = folder
+            .piece_store(&entry, incoming.baseline())?
+            .context("expected stage")?;
+        cached.metadata(&entry, &info, &folder.key)?;
+        cached.put(0, payload)?;
+
+        let rates = crate::rate::Rates::new(0, 0)?;
+        let paused = AtomicBool::new(false);
+        rates.apply_policy(&paused, true, -1, -1);
+        let result = folder.finish(incoming, info.clone(), &cached, || {
+            rates.download_commit(&paused)
+        });
+        assert!(result.is_err());
+        assert!(fs::read(&target)?.is_empty());
+        assert!(
+            folder.begin(&entry)?.is_some(),
+            "pending version was committed"
+        );
+
+        rates.apply_policy(&paused, false, -1, -1);
+        let retry = folder
+            .begin(&entry)?
+            .context("expected uncommitted replacement")?;
+        // No new cache put or transfer: the already verified piece survives pause.
+        assert!(folder.finish(retry, info, &cached, || rates.download_commit(&paused))?);
+        cached.clear()?;
+        assert_eq!(fs::read(&target)?, payload);
         Ok(())
     }
 
@@ -2716,6 +4001,70 @@ mod version_order_tests {
     }
 
     #[test]
+    fn selective_idle_uses_cached_availability_and_selected_ranges() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let owner = ShareKey::generate(Some(2), None)?;
+        let reader = ShareKey::parse(&owner.read_key())?;
+        let folder = Folder::new(
+            root,
+            reader,
+            temp.path().join("index"),
+            [3; 20],
+            false,
+            Preferences {
+                selective: true,
+                ..Default::default()
+            },
+        )?;
+        // Model the reported idle workload: many tombstones outside the
+        // selected subtree. Tree availability hashes exactly the same bytes.
+        let mut entries = BTreeMap::new();
+        for n in 0..20_000 {
+            let path = vec![format!("old-{n:05}").into_bytes()];
+            let entry = dict([("main", dict([("state", int(2))]))]);
+            entries.insert(path, entry);
+        }
+        let live = vec![b"selected".to_vec(), b"missing".to_vec()];
+        entries.insert(
+            live.clone(),
+            dict([(
+                "main",
+                dict([
+                    ("state", int(1)),
+                    ("type", int(1)),
+                    ("path", path_value(&live)),
+                    ("npieces", int(1)),
+                ]),
+            )]),
+        );
+        let tree = Tree::new(entries, &owner)?;
+        let (hash, bits) = tree.availability(&owner)?;
+        assert_eq!(bits, vec![2; 20_001]);
+        assert_eq!(hash, owner.hash(&[tree.root(), bits].concat()));
+        let (repeat_hash, repeat_bits) = tree.availability(&owner)?;
+        assert!(std::ptr::eq(hash, repeat_hash));
+        assert!(std::ptr::eq(bits, repeat_bits));
+        let selected = vec![b"selected".to_vec()];
+        assert_eq!(tree.entries_under(&selected).count(), 1);
+        assert!(folder.selective_idle(&tree)?);
+        {
+            let mut index = folder.index.lock().unwrap();
+            index.selected.insert(selected.clone());
+        }
+        assert!(!folder.selective_idle(&tree)?);
+        {
+            let mut index = folder.index.lock().unwrap();
+            index.excluded.insert(selected);
+        }
+        assert!(folder.selective_idle(&tree)?);
+        folder.index.lock().unwrap().selected.insert(live);
+        assert!(!folder.selective_idle(&tree)?);
+        Ok(())
+    }
+
+    #[test]
     fn index_unselected_batch_reconciles_markers_on_unchanged_scans() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("share");
@@ -2752,7 +4101,7 @@ mod version_order_tests {
         fs::remove_file(&marker)?;
         // An event/peer refresh may skip the unchanged index; a normal scan
         // must still check the local filesystem.
-        folder.refresh_markers_if_needed()?;
+        folder.scan_for_reconcile()?;
         assert!(!marker.exists());
         folder.scan()?;
         assert_eq!(fs::read(&marker)?, contents);
@@ -2859,6 +4208,62 @@ mod index_batch_tests {
     }
 
     #[test]
+    fn explicit_removal_commit_failure_keeps_observed_file_and_selection() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let share = tempfile::tempdir()?;
+        let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
+        let key = ShareKey::generate(Some(2), None)?;
+        db.execute(
+            "INSERT INTO folders VALUES ('test', ?1)",
+            [serde_json::json!({"id":"test","key":key.text,"format":"A","name":"fixture","path":share.path()}).to_string()],
+        )?;
+        let stored = StoredIndex {
+            id: "test".into(),
+            state: state.path().into(),
+        };
+        let folder = Folder::new_stored(
+            share.path().into(),
+            ShareKey::parse(&key.text)?,
+            [7; 20],
+            false,
+            Preferences {
+                selective: true,
+                deletetotrash: false,
+                ..Preferences::default()
+            },
+            stored,
+        )?;
+        let target = share.path().join("keep.txt");
+        fs::write(&target, b"last local copy")?;
+        folder.scan()?;
+        let path = vec![b"keep.txt".to_vec()];
+        let id = hex::encode(crate::crypto::sha1(&[b"keep.txt"]));
+        assert!(folder.select(&id, true, false)?);
+        let original = folder.index.lock().unwrap().entries[&path].entry.clone();
+        db.execute_batch(
+            "CREATE TRIGGER fail_remove BEFORE INSERT ON files
+             WHEN CAST(NEW.path AS TEXT) = 'keep.txt'
+             BEGIN SELECT RAISE(ABORT, 'test removal commit failure'); END;",
+        )?;
+        assert!(folder.select(&id, false, true).is_err());
+        assert_eq!(fs::read(&target)?, b"last local copy");
+        assert!(folder.selected(&path));
+        assert_eq!(folder.index.lock().unwrap().entries[&path].entry, original);
+        let store = SqliteStore::open(state.path())?;
+        let config = store.folder_config("test")?.unwrap();
+        assert_eq!(config["selected"], serde_json::json!(["6b6565702e747874"]));
+        assert_eq!(config["excluded"], serde_json::json!([]));
+        let rows = store.files("test")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(decode(&rows[0].entry)?, original);
+        assert!(!fs::read_dir(share.path())?
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".evicted")));
+        Ok(())
+    }
+
+    #[test]
     fn absent_tombstones_commit_a_bounded_prefix_and_retry_after_failed_batch() -> Result<()> {
         let state = tempfile::tempdir()?;
         let share = tempfile::tempdir()?;
@@ -2957,6 +4362,571 @@ mod index_batch_tests {
             .map(|r| r.entry.clone())
             .collect();
         assert_eq!(signed, entries);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod volume_name_tests {
+    use super::*;
+    use unicode_normalization::UnicodeNormalization;
+
+    fn folder(root: PathBuf, storage: PathBuf, volume: VolumeBehavior) -> Result<Folder> {
+        Ok(Folder::new(
+            root,
+            ShareKey::generate(Some(2), None)?,
+            storage,
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(volume))
+    }
+
+    fn signed_file(key: &ShareKey, path: &[&[u8]], size: usize, have: usize) -> Result<Value> {
+        let relative: RelativePath = path.iter().map(|part| part.to_vec()).collect();
+        let mut main = dict([
+            ("owner", bytes([1; 20])),
+            ("path", path_value(&relative)),
+            ("time", int(10)),
+            ("otime", int(1)),
+            ("type", int(1)),
+            ("state", int(1)),
+            ("size", int(size)),
+            ("npieces", int(usize::from(size > 0))),
+            ("perm", int(0o644)),
+        ]);
+        if size > 0 {
+            main.put("hash", bytes(vec![0; key.digest_size()]));
+        }
+        let mut entry = key.sign(main)?;
+        entry.put("have", int(have));
+        Ok(entry)
+    }
+
+    fn live_paths(folder: &Folder) -> Result<BTreeSet<RelativePath>> {
+        let index = folder.index.lock().unwrap();
+        let mut live = BTreeSet::new();
+        for record in index.entries.values() {
+            if let Some(path) = live_logical_path(folder, record)? {
+                live.insert(path);
+            }
+        }
+        Ok(live)
+    }
+
+    #[test]
+    fn detect_volume_matches_real_filesystem() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let detected = volume::detect_volume(temp.path());
+        fs::write(temp.path().join("Aa"), b"x")?;
+        let listed = volume::list_names(temp.path()).unwrap_or_default();
+        let insensitive =
+            temp.path().join("aa").exists() && !listed.iter().any(|name| name == b"aa");
+        assert_eq!(detected.case_insensitive, insensitive);
+        Ok(())
+    }
+
+    #[test]
+    fn case_sensitive_volume_keeps_distinct_names() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let detected = volume::detect_volume(&root);
+        let folder = folder(
+            root.clone(),
+            temp.path().join("index"),
+            VolumeBehavior::default(),
+        )?;
+        if detected.case_insensitive {
+            fs::write(root.join("Readme.md"), b"one")?;
+            folder.scan()?;
+            assert_eq!(
+                live_paths(&folder)?,
+                BTreeSet::from([vec![b"Readme.md".to_vec()]])
+            );
+            return Ok(());
+        }
+        fs::write(root.join("README.md"), b"upper")?;
+        fs::write(root.join("Readme.md"), b"mixed")?;
+        folder.scan()?;
+        assert_eq!(
+            live_paths(&folder)?,
+            BTreeSet::from([vec![b"README.md".to_vec()], vec![b"Readme.md".to_vec()]])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn case_only_rename_rescans_and_restarts() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let storage = temp.path().join("index");
+        let volume = VolumeBehavior {
+            case_insensitive: true,
+            unicode_normalizing: false,
+            utf8_only: false,
+            name_max: None,
+        };
+        let key = ShareKey::generate(Some(2), None)?;
+        let key_text = key.text.clone();
+        let folder = Folder::new(
+            root.clone(),
+            key,
+            storage.clone(),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(volume);
+        fs::write(root.join("foo.txt"), b"original contents")?;
+        folder.scan()?;
+        fs::rename(root.join("foo.txt"), root.join("Foo.txt"))?;
+        folder.scan()?;
+        assert_eq!(
+            live_paths(&folder)?,
+            BTreeSet::from([vec![b"Foo.txt".to_vec()]])
+        );
+        assert_eq!(fs::read(root.join("Foo.txt"))?, b"original contents");
+        folder.scan()?;
+        let restarted = Folder::new(
+            root.clone(),
+            ShareKey::parse(&key_text)?,
+            storage,
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(volume);
+        restarted.scan()?;
+        assert_eq!(
+            live_paths(&restarted)?,
+            BTreeSet::from([vec![b"Foo.txt".to_vec()]])
+        );
+        fs::rename(root.join("Foo.txt"), root.join("foo.txt"))?;
+        restarted.scan()?;
+        assert_eq!(
+            live_paths(&restarted)?,
+            BTreeSet::from([vec![b"foo.txt".to_vec()]])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn equivalent_collision_preserves_destination_bytes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.text)?,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(VolumeBehavior {
+            case_insensitive: true,
+            unicode_normalizing: false,
+            utf8_only: false,
+            name_max: None,
+        });
+        fs::write(root.join("README.md"), b"destination")?;
+        folder.scan()?;
+        let incoming = signed_file(&rw, &[b"Readme.md"], 0, 0)?;
+        let remote_live =
+            BTreeSet::from([vec![b"README.md".to_vec()], vec![b"Readme.md".to_vec()]]);
+        folder.apply_without_data_deferred(&incoming, &remote_live)?;
+        assert_eq!(fs::read(root.join("README.md"))?, b"destination");
+        assert!(folder.name_conflict_message().is_some());
+        folder.scan()?;
+        assert_eq!(fs::read(root.join("README.md"))?, b"destination");
+        Ok(())
+    }
+
+    #[test]
+    fn nfc_nfd_collision_preserves_destination_bytes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.text)?,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(VolumeBehavior {
+            case_insensitive: true,
+            unicode_normalizing: true,
+            utf8_only: false,
+            name_max: None,
+        });
+        let local: String = "café.txt".nfc().collect();
+        let remote: String = "café.txt".nfd().collect();
+        fs::write(root.join(&local), b"nfc-bytes")?;
+        folder.scan()?;
+        let incoming = signed_file(&rw, &[remote.as_bytes()], 0, 0)?;
+        let remote_live = BTreeSet::from([
+            vec![local.as_bytes().to_vec()],
+            vec![remote.as_bytes().to_vec()],
+        ]);
+        folder.apply_without_data_deferred(&incoming, &remote_live)?;
+        assert_eq!(fs::read(root.join(&local))?, b"nfc-bytes");
+        assert!(folder.name_conflict_message().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn directory_rename_and_reserved_alias_protect_metadata() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.text)?,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(VolumeBehavior {
+            case_insensitive: true,
+            unicode_normalizing: false,
+            utf8_only: false,
+            name_max: None,
+        });
+        fs::create_dir(root.join(".sync"))?;
+        fs::write(root.join(".sync").join("ID"), b"keep-metadata")?;
+        fs::create_dir(root.join("Docs"))?;
+        fs::write(root.join("Docs").join("a.txt"), b"dir")?;
+        folder.scan()?;
+        fs::rename(root.join("Docs"), root.join("docs"))?;
+        folder.scan()?;
+        assert_eq!(
+            live_paths(&folder)?,
+            BTreeSet::from([
+                vec![b"docs".to_vec()],
+                vec![b"docs".to_vec(), b"a.txt".to_vec()]
+            ])
+        );
+        let main = dict([
+            ("owner", bytes([1; 20])),
+            ("path", path_value(&vec![b".SYNC".to_vec()])),
+            ("time", int(10)),
+            ("otime", int(1)),
+            ("type", int(2)),
+            ("state", int(1)),
+            ("perm", int(0o755)),
+        ]);
+        let incoming = rw.sign(main)?;
+        folder.apply_without_data(&incoming)?;
+        assert_eq!(fs::read(root.join(".sync").join("ID"))?, b"keep-metadata");
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_f_replica_paths_preserve_signed_history() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let storage = temp.path().join("index");
+        let writer = ShareKey::generate(Some(3), Some(true))?;
+        let replica_key = writer.cipher_key().unwrap();
+        let volume = VolumeBehavior {
+            name_max: Some(255),
+            ..VolumeBehavior::default()
+        };
+        let open = || -> Result<Folder> {
+            Ok(Folder::new(
+                root.clone(),
+                ShareKey::parse(&replica_key)?,
+                storage.clone(),
+                [2; 20],
+                false,
+                Preferences::default(),
+            )?
+            .with_volume_behavior(volume))
+        };
+        let folder = open()?;
+        folder.remember_public(writer.signer.as_ref().unwrap().verifying_key().as_bytes())?;
+        let accepted = vec![b'a'; 143];
+        let rejected = vec![b'b'; 144];
+        let accepted_entry = signed_file(&writer, &[&accepted], 0, 0)?;
+        let rejected_entry = signed_file(&writer, &[&rejected], 10, 1)?;
+        let accepted_wire = writer.wire_path(&vec![accepted]);
+        let rejected_wire = writer.wire_path(&vec![rejected.clone()]);
+        assert_eq!(accepted_wire[0].len(), 244);
+        assert_eq!(rejected_wire[0].len(), 269);
+        let child = "界".repeat(48).into_bytes();
+        let nested_wire = writer.wire_path(&vec![b"nested".to_vec(), child]);
+        assert_eq!(nested_wire[1].len(), 256);
+        assert!(volume
+            .encrypted_name_error(&nested_wire)
+            .unwrap()
+            .contains("component 2"));
+
+        assert!(folder.begin(&rejected_entry)?.is_none());
+        assert!(folder
+            .name_conflict_message()
+            .unwrap()
+            .contains("NAME_MAX=255"));
+        assert!(folder.begin(&rejected_entry)?.is_none());
+        assert_eq!(
+            folder.tree()?.entries[&rejected_wire].number_or("have", 0)?,
+            0
+        );
+        folder.apply_without_data(&accepted_entry)?;
+        assert!(root.join(OsStr::from_bytes(&accepted_wire[0])).is_file());
+        assert!(!folder.materialized(&rejected_wire, rejected_entry.data("sig")?)?);
+        drop(folder);
+        let restarted = open()?;
+        restarted.scan()?;
+        assert!(restarted
+            .name_conflict_message()
+            .unwrap()
+            .contains("NAME_MAX=255"));
+        assert_eq!(
+            restarted.index.lock().unwrap().entries[&rejected_wire]
+                .entry
+                .data("sig")?,
+            rejected_entry.data("sig")?
+        );
+        let deleted = writer.sign(dict([
+            ("owner", bytes([1; 20])),
+            ("path", path_value(&vec![rejected])),
+            ("time", int(20)),
+            ("otime", int(2)),
+            ("type", int(1)),
+            ("state", int(2)),
+            ("size", int(0)),
+        ]))?;
+        restarted.apply_without_data(&deleted)?;
+        assert!(restarted.name_conflict_message().is_none());
+        assert_eq!(
+            restarted.index.lock().unwrap().entries[&rejected_wire]
+                .entry
+                .field("main")?
+                .num("state")?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unrepresentable_non_utf8_path_is_isolated_on_utf8_only_volume() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let storage = temp.path().join("index");
+        let rw = ShareKey::generate(Some(2), None)?;
+        let volume = VolumeBehavior {
+            case_insensitive: false,
+            unicode_normalizing: false,
+            utf8_only: true,
+            name_max: None,
+        };
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.text)?,
+            storage.clone(),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(volume);
+
+        // Non-empty non-UTF-8 file via begin() is isolated and never written to disk.
+        let bad_bytes = b"non-utf8-\xff.txt";
+        let non_empty_bad = signed_file(&rw, &[bad_bytes], 12, 1)?;
+        assert!(folder.begin(&non_empty_bad)?.is_none());
+        let message = folder
+            .name_conflict_message()
+            .expect("expected unrepresentable name conflict");
+        assert!(message.contains("non-UTF-8"));
+        assert!(!root.join(OsStr::from_bytes(bad_bytes)).exists());
+        // Re-applying the same entry does not retry endlessly.
+        assert!(folder.begin(&non_empty_bad)?.is_none());
+
+        // Unrelated valid UTF-8 sibling files continue syncing cleanly.
+        let sibling = signed_file(&rw, &[b"sibling.txt"], 0, 0)?;
+        folder.apply_without_data(&sibling)?;
+        assert!(root.join("sibling.txt").is_file());
+
+        // Rescanning and restarting do not publish a false deletion for the isolated entry.
+        folder.scan()?;
+        let bad_wire = vec![bad_bytes.to_vec()];
+        assert_eq!(
+            folder.index.lock().unwrap().entries[&bad_wire]
+                .entry
+                .field("main")?
+                .num("state")?,
+            1
+        );
+        drop(folder);
+        let restarted = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.text)?,
+            storage,
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(volume);
+        restarted.scan()?;
+        assert_eq!(
+            restarted.index.lock().unwrap().entries[&bad_wire]
+                .entry
+                .field("main")?
+                .num("state")?,
+            1
+        );
+        assert!(restarted.begin(&non_empty_bad)?.is_none());
+        assert!(restarted.name_conflict_message().is_some());
+
+        // Remote deletion clears the isolated conflict cleanly without touching disk.
+        let mut deleted_main = dict([
+            ("owner", bytes([1; 20])),
+            ("path", path_value(&bad_wire)),
+            ("time", int(20)),
+            ("otime", int(2)),
+            ("type", int(1)),
+            ("state", int(2)),
+            ("size", int(0)),
+            ("perm", int(0o644)),
+        ]);
+        deleted_main.put("mtime", int(20));
+        let deleted = rw.sign(deleted_main)?;
+        restarted.apply_without_data(&deleted)?;
+        assert!(restarted.name_conflict_message().is_none());
+        assert_eq!(
+            restarted.index.lock().unwrap().entries[&bad_wire]
+                .entry
+                .field("main")?
+                .num("state")?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn remote_case_only_rename_of_non_empty_file_does_not_conflict() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.text)?,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(VolumeBehavior {
+            case_insensitive: true,
+            unicode_normalizing: false,
+            utf8_only: false,
+            name_max: None,
+        });
+        fs::write(root.join("foo.txt"), b"rename-payload")?;
+        folder.scan()?;
+        let payload = b"rename-payload";
+        let source = NamedTempFile::new_in(temp.path())?;
+        fs::write(source.path(), payload)?;
+        let info = make_info(source.as_file(), stamp(&source.as_file().metadata()?), &rw)?;
+        let mut main = signed_file(&rw, &[b"Foo.txt"], payload.len(), 1)?
+            .field("main")?
+            .clone();
+        main.put("hash", bytes(content_hash(&info, &rw)?));
+        let entry = rw.sign(main)?;
+        folder
+            .key
+            .verify_entry(Some(&rw.signer.as_ref().unwrap().verifying_key()), &entry)?;
+        let remote_live = Arc::new(BTreeSet::from([vec![b"Foo.txt".to_vec()]]));
+        // Without an offering peer's evidence (e.g. background cached
+        // completion), do not turn an equivalent-name check into a conflict.
+        assert!(folder.begin(&entry)?.is_none());
+        assert!(folder.name_conflict_message().is_none());
+        // A scan can occur immediately after the remote list was received.
+        folder.scan()?;
+        let incoming = folder
+            .begin_with_remote_live(&entry, Some(Arc::clone(&remote_live)))?
+            .context("remote rename should have its own live paths")?;
+        let cached = folder
+            .piece_store(&entry, incoming.baseline())?
+            .context("stage")?;
+        cached.metadata(&entry, &info, &folder.key)?;
+        cached.put(0, payload)?;
+        // Another peer's simultaneous view includes both spellings; it is
+        // a conflict under that snapshot, not under the first peer's.
+        let other = BTreeSet::from([vec![b"foo.txt".to_vec()], vec![b"Foo.txt".to_vec()]]);
+        assert!(folder
+            .plan_with_rules(&entry, &folder.index.lock().unwrap(), None, Some(&other))?
+            .context("other peer's collision")?
+            .conflict
+            .is_some());
+        folder.scan()?;
+        assert!(folder.finish(incoming, info, &cached, || Ok(()))?);
+        cached.clear()?;
+        assert!(folder.name_conflict_message().is_none());
+        assert_eq!(fs::read(root.join("Foo.txt"))?, payload);
+        assert!(volume::list_names(&root)
+            .context("directory listing")?
+            .iter()
+            .any(|name| name == b"Foo.txt"));
+        assert!(!volume::list_names(&root)
+            .context("directory listing")?
+            .iter()
+            .any(|name| name == b"foo.txt"));
+        Ok(())
+    }
+
+    #[test]
+    fn same_owner_edits_cycle_write_times() -> Result<()> {
+        let peer = [2_u8; 20];
+        let other = [3_u8; 20];
+        assert_eq!(next_write_times(None, &peer), 1);
+
+        let first = dict([
+            ("state", int(1)),
+            ("owner", bytes(peer)),
+            ("write_times", Value::Int(1)),
+        ]);
+        assert_eq!(next_write_times(Some(&first), &peer), 2);
+
+        let second = dict([
+            ("state", int(1)),
+            ("owner", bytes(peer)),
+            ("write_times", Value::Int(2)),
+        ]);
+        assert_eq!(next_write_times(Some(&second), &peer), 3);
+
+        let third = dict([
+            ("state", int(1)),
+            ("owner", bytes(peer)),
+            ("write_times", Value::Int(3)),
+        ]);
+        assert_eq!(next_write_times(Some(&third), &peer), 1);
+
+        let foreign = dict([
+            ("state", int(1)),
+            ("owner", bytes(other)),
+            ("write_times", Value::Int(2)),
+        ]);
+        assert_eq!(next_write_times(Some(&foreign), &peer), 1);
+
+        let deleted = dict([
+            ("state", int(2)),
+            ("owner", bytes(peer)),
+            ("write_times", Value::Int(2)),
+        ]);
+        assert_eq!(next_write_times(Some(&deleted), &peer), 1);
         Ok(())
     }
 }

@@ -284,6 +284,93 @@ class MigrateTests(unittest.TestCase):
             folder.finish_cached()
             self.assertEqual((self.share / name.decode()).read_bytes(), enc)
 
+    def test_import_def_selective_sync_preserves_selected_set(self):
+        writer = StandardKey.generate(encrypted=True)
+        key = StandardKey(writer.read_key)
+        state_file(self.original / "sync.dat", {b"folders": [{
+            b"folder_id": 12, b"path": os.fsencode(self.old_path), b"ui_name": b"EncryptedSelective",
+            b"selective_sync": 1,
+            b"key": {b"secret": key.key, b"pub_key": writer.public}, b"fc": {b"db_name": b"share.db"},
+        }]})
+        self.config.write_text("{}")
+        (self.share / ".sync/ID").write_bytes(key.share + (12).to_bytes(8, "little"))
+
+        hydrated = self.content
+        partial = self.content[:50000]
+        remote = self.content + b"remote"
+        hydrated_info = encrypt_piece_metadata(
+            lambda offset, size: hydrated[offset:offset+size], len(hydrated), 32768, writer.enc_key,
+        )
+        hydrated_digest = encrypted_meta_hash(hydrated_info)
+        partial_info = encrypt_piece_metadata(
+            lambda offset, size: partial[offset:offset+size], len(partial), 32768, writer.enc_key,
+        )
+        partial_digest = encrypted_meta_hash(partial_info)
+        remote_info = encrypt_piece_metadata(
+            lambda offset, size: remote[offset:offset+size], len(remote), 32768, writer.enc_key,
+        )
+        remote_digest = encrypted_meta_hash(remote_info)
+
+        def make_entry(name, size, npieces, digest, extra=()):
+            wire = encrypt_manifest_main({
+                b"path": [name], b"type": 1, b"state": 1,
+                b"size": size, b"npieces": npieces, b"hash": digest,
+                b"time": 100, b"mtime": 95, b"otime": 1, b"owner": self.owner, b"perm": 0o644,
+            } if size else {
+                b"path": [name], b"type": 1, b"state": 1, b"size": 0,
+                b"time": 100, b"mtime": 95, b"otime": 1, b"owner": self.owner, b"perm": 0o644,
+            }, writer.enc_key)
+            fields = [
+                (2, (1, 1)), (3, (8, 100)), (4, (1, 1)), (5, (8, 95)), (6, (8, size)),
+                (0x0A, (4, 0o644)), (0x0B, (0, self.owner)),
+                (0x0C, (0, wire[b"epart"])), (0x0D, (0, writer.sign_manifest(wire))),
+                (0x1E, (0, sha(encode(wire)))), (0x1F, (8, 1)),
+                (0x20, (0, index_blob([(1, (0, name))]))),
+            ]
+            if size:
+                fields.extend([(7, (0, digest)), (8, (8, npieces))])
+            fields.extend(extra)
+            return name.decode(), index_blob(fields)
+
+        (self.share / "hydrated.bin").write_bytes(hydrated)
+        (self.share / "empty.txt").write_bytes(b"")
+        (self.share / ".sync" / (sha(b"partial.bin\0").hex().upper() + ".!sync")).write_bytes(partial[:32768])
+
+        with closing(sqlite3.connect(self.original / "share.db")) as db, db:
+            db.execute("CREATE TABLE meta(hash BLOB PRIMARY KEY, data BLOB)")
+            db.execute("CREATE TABLE files(path TEXT PRIMARY KEY, data BLOB)")
+            db.execute("INSERT INTO meta VALUES (?, ?)", (hydrated_digest, encode({b"info": hydrated_info})))
+            db.execute("INSERT INTO meta VALUES (?, ?)", (partial_digest, encode({b"info": partial_info})))
+            db.execute("INSERT INTO meta VALUES (?, ?)", (remote_digest, encode({b"info": remote_info})))
+            rows = [
+                make_entry(b"hydrated.bin", len(hydrated), 3, hydrated_digest),
+                make_entry(b"empty.txt", 0, 0, None),
+                make_entry(b"partial.bin", len(partial), 2, partial_digest,
+                           extra=((0x0E, (8, 1)), (0x0F, (0, b"\x01\0\0\0")))),
+                make_entry(b"remote_only.bin", len(remote), 3, remote_digest),
+            ]
+            db.executemany("INSERT INTO files VALUES (?, ?)", rows)
+
+        dry = self.cli("--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        dry_report = json.loads(dry.stdout)
+        self.assertTrue(dry_report["dry_run"])
+        self.assertEqual(dry_report["selective_folders_need_review"], 1)
+
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["selective_folders_need_review"], 1)
+        self.assertEqual(report["indexed_files"], 1)
+        self.assertEqual(report["indexed_entries"], 1)
+        self.assertEqual(report["verified_pieces"], 1)
+
+        with closing(Store(self.output)) as store:
+            config, = store.folders()
+            self.assertTrue(config.selective)
+            self.assertEqual(config.selected, ("empty.txt", "hydrated.bin", "partial.bin"))
+            self.assertNotIn("remote_only.bin", config.selected)
+
     def test_resume_will_not_overwrite_a_predecessor_modified_after_import(self):
         self.fixture(read_only=True)
         self.assertEqual(self.cli().returncode, 0)

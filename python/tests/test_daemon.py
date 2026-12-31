@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import base64
-from contextlib import ExitStack, redirect_stderr
+from contextlib import closing, ExitStack, redirect_stderr
 from datetime import datetime
 from hashlib import sha256, shake_256
 from io import StringIO
@@ -26,12 +26,17 @@ from rustle_sync.publish import metadata
 from rustle_sync.resume import PieceStream
 from rustle_sync.store import Store
 from rustle_sync.streams import _listxattr, _setxattr
-from rustle_sync.watch import FSEVENT_FLAG_HISTORY_DONE, FSEVENT_FLAG_ROOT_CHANGED, _match_fsevents
+from rustle_sync.watch import (
+    FSEVENT_FLAG_HISTORY_DONE,
+    FSEVENT_FLAG_MOUNT,
+    FSEVENT_FLAG_MUST_SCAN_SUBDIRS,
+    FSEVENT_FLAG_ROOT_CHANGED,
+    _match_fsevents,
+)
 
 
 class DiscoveredRosterTests(unittest.TestCase):
     def test_unconnected_candidates_remain_offline_deduplicate_and_expire(self):
-        from threading import RLock
         from types import SimpleNamespace
 
         local, recorded, tracker, lan = (bytes([i]) * 20 for i in range(1, 5))
@@ -42,19 +47,21 @@ class DiscoveredRosterTests(unittest.TestCase):
                                    usetracker=True, searchdht=True),
             peer_statuses=lambda **kw: history,
         )
-        node = SimpleNamespace(
-            lock=RLock(), paused=False, peer_id=local,
-            discoveries={"folder": {c: 99.0, "127.0.0.1:6005": 30.0}},
-            discovery_peer_ids={"folder": {c: lan}},
-            tracker_peers={"folder": {
-                recorded: {"seen": 99.0, "hosts": (a,), "utp_hosts": ()},
-                tracker: {"seen": 98.0, "hosts": (b,), "utp_hosts": (b,)},
-                lan: {"seen": 96.0, "hosts": (c,), "utp_hosts": ()},
-                local: {"seen": 99.0, "hosts": (a,), "utp_hosts": ()},
-            }},
-            dht_peers={"folder": {a: 97.0, b: 99.0, d: 99.0,
-                                  "127.0.0.1:6006": -700.0}},
-        )
+        root = self.enterContext(TemporaryDirectory())
+        store = self.enterContext(closing(Store(Path(root))))
+        node = self.enterContext(closing(Node(store, {
+            "listening_address": "127.0.0.1", "enable_dht": False, "enable_utp": False,
+        })))
+        node.peer_id = local
+        node.discoveries = {"folder": {c: 99.0, "127.0.0.1:6005": 30.0}}
+        node.discovery_peer_ids = {"folder": {c: lan}}
+        node.tracker_peers = {"folder": {
+            recorded: {"seen": 99.0, "hosts": (a,), "utp_hosts": ()},
+            tracker: {"seen": 98.0, "hosts": (b,), "utp_hosts": (b,)},
+            lan: {"seen": 96.0, "hosts": (c,), "utp_hosts": ()},
+            local: {"seen": 99.0, "hosts": (a,), "utp_hosts": ()},
+        }}
+        node.dht_peers = {"folder": {a: 97.0, b: 99.0, d: 99.0, "127.0.0.1:6006": -700.0}}
         with patch("rustle_sync.daemon.time.monotonic", return_value=100.0), \
                 patch("rustle_sync.daemon.time.time", return_value=1000.0):
             rows = Node.folder_peer_statuses(node, folder)
@@ -237,7 +244,7 @@ class DaemonTests(unittest.TestCase):
         renamed = "moved/nested/renamed"
         self.eventually(lambda: renamed in indexed() and relative not in indexed())
 
-        (root / ".sync").mkdir()
+        self.assertTrue((root / ".sync" / "ID").is_file())
         rules = root / ".sync" / "IgnoreList"
         rules.write_bytes(b"/moved/**/renamed\n")
         self.eventually(lambda: renamed not in indexed())
@@ -270,6 +277,22 @@ class DaemonTests(unittest.TestCase):
             _match_fsevents([(b"/private/tmp/share", FSEVENT_FLAG_ROOT_CHANGED)], roots),
             {"f1"},
         )
+        self.assertEqual(
+            _match_fsevents([(b"/private/tmp", FSEVENT_FLAG_ROOT_CHANGED)], roots),
+            {"f1"},
+        )
+        self.assertEqual(
+            _match_fsevents([(b"/private/tmp/other", FSEVENT_FLAG_ROOT_CHANGED)], roots),
+            set(),
+        )
+        self.assertEqual(
+            _match_fsevents([(b"", FSEVENT_FLAG_MOUNT)], roots),
+            {"f1"},
+        )
+        self.assertEqual(
+            _match_fsevents([(b"", FSEVENT_FLAG_MUST_SCAN_SUBDIRS)], roots),
+            {"f1"},
+        )
 
     def test_ignore_rules_protect_local_files_from_peer_updates_and_deletes(self):
         a, _ = self.start_node("owner", enable_file_system_notifications=False)
@@ -282,23 +305,34 @@ class DaemonTests(unittest.TestCase):
         a.add_folder(str(source), key, searchlan=False)
         folder = b.add_folder(str(output), StandardKey(key.read_key), searchlan=False,
                               hosts=[f"127.0.0.1:{a.peer_port}"], override=True)
+        # Publish complete fixture versions atomically. Writing directly into
+        # a scanned directory can expose a legitimate transient zero-byte
+        # version before write_bytes() writes the intended payload.
+        def publish(path, content):
+            staging = self.root / "ignore-test-staging"
+            staging.write_bytes(content)
+            os.replace(staging, path)
+
         remote_tree = source / "a-tree"
         remote_tree.mkdir()
-        (remote_tree / "shared.txt").write_bytes(b"shared subtree")
-        (source / "protected.txt").write_bytes(b"initial contents")
+        publish(remote_tree / "shared.txt", b"shared subtree")
+        publish(source / "protected.txt", b"initial contents")
         protected = output / "protected.txt"
-        self.eventually(lambda: protected.is_file() and (b"protected.txt",) in folder.tree().entries)
-        self.eventually(lambda: (output / "a-tree" / "shared.txt").is_file())
+        self.eventually(lambda: protected.is_file() and protected.read_bytes() == b"initial contents"
+                        and (b"protected.txt",) in folder.tree().entries)
+        shared = output / "a-tree" / "shared.txt"
+        self.eventually(lambda: shared.is_file() and shared.read_bytes() == b"shared subtree")
         (output / ".sync").mkdir(exist_ok=True)
-        (output / ".sync" / "IgnoreList").write_bytes(b"protected.txt\n*.drop\n")
+        publish(output / ".sync" / "IgnoreList", b"protected.txt\n*.drop\n")
         self.eventually(lambda: (b"protected.txt",) not in folder.tree().entries)
         retained = output / "a-tree" / "local.drop"
-        retained.write_bytes(b"keep in the deleted remote directory")
+        publish(retained, b"keep in the deleted remote directory")
 
-        (source / "protected.txt").write_bytes(b"different remote version")
-        (source / "incoming.drop").write_bytes(b"should never be downloaded")
-        (source / "kept").write_bytes(b"ordinary update")
-        self.eventually(lambda: (output / "kept").is_file())
+        publish(source / "protected.txt", b"different remote version")
+        publish(source / "incoming.drop", b"should never be downloaded")
+        publish(source / "kept", b"ordinary update")
+        kept = output / "kept"
+        self.eventually(lambda: kept.is_file() and kept.read_bytes() == b"ordinary update")
         self.assertEqual(protected.read_bytes(), b"initial contents")
         self.assertFalse((output / "incoming.drop").exists())
 
@@ -748,8 +782,14 @@ class DaemonTests(unittest.TestCase):
         (source / "nested").mkdir()
         original = source / "nested" / "file.txt"
         active = output / "nested" / "file.txt"
+        # Publish exactly three complete versions. A create or truncating write
+        # exposes a transient empty file to the live scanner before write_bytes()
+        # writes the payload, and that legitimate version can also be archived.
+        # Stage outside the share, on the same filesystem, then replace atomically.
+        staged = self.root / "next-archive-version"
         for content in (b"first contents", b"second contents", b"third contents"):
-            original.write_bytes(content)
+            staged.write_bytes(content)
+            staged.replace(original)
             self.eventually(lambda: active.is_file() and active.read_bytes() == content)
         original.unlink()
         (source / "nested").rmdir()
@@ -889,3 +929,41 @@ class DaemonTests(unittest.TestCase):
                         and (output / "late.txt").read_bytes() == b"arrived via decoupled sync")
         # Periodic peer sync pulled the remote file without triggering extra full directory scans.
         self.assertEqual(scan_count, initial_scans)
+
+    def test_incoming_bittorrent_handshake_closes_without_error_log(self):
+        import socket
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from rustle_sync.daemon import PeerHandler
+        from rustle_sync.protocol import SocketWire
+
+        def run_opening(payload):
+            server_sock, client_sock = socket.socketpair()
+            try:
+                client_sock.sendall(payload)
+                client_sock.shutdown(socket.SHUT_WR)
+                node = SimpleNamespace(
+                    sync_max_time_diff=600,
+                    _on_incoming_authenticated=lambda *a, **kw: None,
+                    _on_incoming_closed=lambda *a, **kw: None,
+                    _tunnel_compression_kwargs=lambda: {},
+                    track_socket=lambda sock, timeout=30: nullcontext(SocketWire(sock, timeout=timeout)),
+                    get_share=lambda share: None,
+                    peer_id=b"\x20" + bytes(19),
+                    name="test",
+                    advanced=None,
+                )
+                server = SimpleNamespace(node=node)
+                with self.assertLogs("rustle_sync.daemon", level="DEBUG") if payload[:4] != b"\x13Bit" else nullcontext() as cm:
+                    PeerHandler(server_sock, ("127.0.0.1", 12345), server)
+                return cm.output if payload[:4] != b"\x13Bit" else []
+            finally:
+                server_sock.close()
+                client_sock.close()
+
+        with patch("rustle_sync.daemon.log.debug") as debug_log:
+            run_opening(b"\x13BitTorrent protocol" + bytes(48))
+            debug_log.assert_not_called()
+
+        logs = run_opening((45).to_bytes(4, "big"))
+        self.assertTrue(any("Invalid advanced TLS opening length" in line for line in logs), logs)

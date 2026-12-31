@@ -1,0 +1,519 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  versions:
+    name: Check release tag and source versions
+    outputs:
+      macos: ${{ steps.mac.outputs.labels }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Check source alignment and release event
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: python packaging/check_release_version.py --tag "$RELEASE_TAG" --ref "$GITHUB_REF" --prerelease "$PRERELEASE"
+
+      - name: Target self-hosted Apple Silicon for release jobs
+        id: mac
+        env:
+          MACOS_RUNNER_MODE: self-hosted
+          MACOS_RUNNER_LABEL: ${{ vars.MACOS_RUNNER_LABEL }}
+        run: python3 .github/ci/macos_runner.py
+
+  gate-linux:
+    name: Linux / ${{ matrix.check }}
+    needs: versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {check: Python 3.13, version: '3.13', timeout: 25}
+          - {check: Rust tests, timeout: 15}
+          - {check: rust → python, target: rust, peer: python, timeout: 30}
+          - {check: python → rust, target: python, peer: rust, timeout: 30}
+          - {check: Python 3.14, version: '3.14', timeout: 25}
+          - {check: Installed wheel, timeout: 30}
+          - {check: rust → rust, target: rust, peer: rust, timeout: 30}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/test-python
+        if: matrix.version
+        with:
+          version: ${{ matrix.version }}
+      - uses: ./.github/actions/test-rust
+        if: matrix.check == 'Rust tests'
+      - uses: ./.github/actions/test-peers
+        if: matrix.target
+        with:
+          target: ${{ matrix.target }}
+          peer: ${{ matrix.peer }}
+      - uses: ./.github/actions/test-wheel
+        if: matrix.check == 'Installed wheel'
+
+  gate-macos:
+    name: macOS / ${{ matrix.check }}
+    needs: versions
+    runs-on: ${{ fromJSON(needs.versions.outputs.macos) }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {check: Python 3.13, version: '3.13', timeout: 25}
+          - {check: Rust tests, timeout: 15}
+          - {check: rust → python, target: rust, peer: python, timeout: 30}
+          - {check: python → rust, target: python, peer: rust, timeout: 30}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Prepare isolated Python 3.13 on Apple Silicon
+        run: |
+          test "$RUNNER_ENVIRONMENT" = self-hosted
+          test "$(uname -m)" = arm64
+          bash .github/ci/prepare_macos_python.sh
+      - name: Prepare Rust stable on Apple Silicon
+        if: matrix.target || matrix.check == 'Rust tests'
+        run: bash .github/ci/prepare_macos_rust.sh
+      - uses: ./.github/actions/test-python
+        if: matrix.version
+        with:
+          version: ${{ matrix.version }}
+      - uses: ./.github/actions/test-rust
+        if: matrix.check == 'Rust tests'
+      - uses: ./.github/actions/test-peers
+        if: matrix.target
+        with:
+          target: ${{ matrix.target }}
+          peer: ${{ matrix.peer }}
+
+  linux-build:
+    needs: gate-linux
+    name: Package Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-22.04, arch: x86_64}
+          - {runner: ubuntu-22.04-arm, arch: aarch64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/package-linux
+        with:
+          arch: ${{ matrix.arch }}
+
+  linux-publish:
+    name: Attach tested Linux binaries to the published GitHub Release
+    needs: linux-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify release commit, tag and source versions
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 packaging/check_release_version.py --tag "$RELEASE_TAG" --ref "$GITHUB_REF" --prerelease "$PRERELEASE"
+          refs="$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")"
+          resolved="$(awk -v ref="refs/tags/$RELEASE_TAG^{}" '$2 == ref {print $1}' <<< "$refs")"
+          if [[ -z "$resolved" ]]; then
+              resolved="$(awk -v ref="refs/tags/$RELEASE_TAG" '$2 == ref {print $1}' <<< "$refs")"
+          fi
+          test "$resolved" = "$GITHUB_SHA"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rustle-sync-linux-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/linux-out
+      - name: Verify checksums and upload both architectures
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/linux-out"
+          assets=()
+          for arch in x86_64 aarch64; do
+              archive="rustle-sync-${RELEASE_TAG#v}-linux-$arch.tar.gz"
+              test -f "$archive"
+              test -f "$archive.sha256"
+              test "$(wc -l < "$archive.sha256")" -eq 1
+              read -r digest filename extra < "$archive.sha256"
+              [[ "$digest" =~ ^[a-f0-9]{64}$ && "$filename" == "$archive" && -z "$extra" ]]
+              sha256sum -c "$archive.sha256"
+              assets+=("$archive" "$archive.sha256")
+          done
+          gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+
+  macos-dmg:
+    name: Build Apple Silicon DMG (arm64)
+    needs: [versions, gate-macos]
+    runs-on: ${{ fromJSON(needs.versions.outputs.macos) }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify native Apple Silicon packaging environment
+        shell: bash
+        run: |
+          test "$RUNNER_ENVIRONMENT" = self-hosted
+          test "$(uname -m)" = arm64
+          for directory in /opt/homebrew/bin /opt/homebrew/sbin "$HOME/.cargo/bin"; do
+            if [[ -d "$directory" ]]; then
+              printf '%s\n' "$directory" >> "$GITHUB_PATH"
+            fi
+          done
+      - name: Prepare Rust stable toolchain on self-hosted macOS
+        shell: bash
+        run: bash .github/ci/prepare_macos_rust.sh
+      - name: Ensure OpenSSL 3 static libraries are installed
+        shell: bash
+        run: |
+          if ! openssl_dir="$(brew --prefix openssl@3 2>/dev/null)" || [[ ! -f "$openssl_dir/lib/libssl.a" ]]; then
+            brew install openssl@3
+            openssl_dir="$(brew --prefix openssl@3)"
+          fi
+          printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
+      - name: Build and verify Apple Silicon DMG
+        shell: bash
+        run: bash packaging/macos/build-dmg.sh --output-dir "$RUNNER_TEMP/dmg-out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rustle-sync-macos-arm64-dmg
+          path: |
+            ${{ runner.temp }}/dmg-out/*.dmg
+            ${{ runner.temp }}/dmg-out/*.dmg.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  macos-publish:
+    name: Attach DMG to GitHub Release
+    needs: macos-dmg
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rustle-sync-macos-arm64-dmg
+          path: ${{ runner.temp }}/dmg-out
+      - name: Upload DMG and SHA-256 checksum to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            "$RUNNER_TEMP"/dmg-out/*.dmg \
+            "$RUNNER_TEMP"/dmg-out/*.dmg.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+  homebrew-offline:
+    name: Check stable Homebrew definitions
+    if: ${{ !github.event.release.prerelease }}
+    needs: macos-publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/homebrew-offline
+
+  homebrew-prepare:
+    name: Verify Homebrew on macOS
+    needs: [versions, homebrew-offline]
+    runs-on: ${{ fromJSON(needs.versions.outputs.macos) }}
+    timeout-minutes: 75
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_AUTOREMOVE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Prepare isolated Python 3.13 on Apple Silicon
+        run: |
+          test "$RUNNER_ENVIRONMENT" = self-hosted
+          test "$(uname -m)" = arm64
+          bash .github/ci/prepare_macos_python.sh
+      - name: Reserve a clean Homebrew fixture
+        id: fixture
+        run: python3 packaging/homebrew/runner_fixture.py prepare
+      - uses: ./.github/actions/homebrew-prepare
+      - name: Remove this release's Homebrew fixture
+        if: always() && steps.fixture.outcome == 'success'
+        run: python3 packaging/homebrew/runner_fixture.py cleanup
+
+  homebrew-linux:
+    name: Verify Homebrew on Linux
+    needs: homebrew-prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/homebrew-linux
+
+  homebrew-propose:
+    name: Propose a tap update
+    needs: [homebrew-prepare, homebrew-linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: homebrew-tap
+    concurrency:
+      group: homebrew-tap-update
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stable-homebrew-update
+          path: ${{ runner.temp }}/homebrew-update
+      - name: Propose an update PR (never merge or create a repository)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == zhongkechen/rustle-sync ]]
+          : "${GH_TOKEN:?Configure a token scoped to the existing homebrew-tap repository}"
+          tap=zhongkechen/homebrew-tap
+          version="$(PYTHONPATH=packaging/homebrew python3 -c 'import sys; from prepare_tap import stable_version; print(stable_version(sys.argv[1]))' "$RELEASE_TAG")"
+          [[ "$(gh repo view "$tap" --json nameWithOwner,isPrivate,isArchived --jq 'select(.isPrivate == false and .isArchived == false) | .nameWithOwner')" == "$tap" ]]
+          base="$(gh repo view "$tap" --json defaultBranchRef --jq '.defaultBranchRef.name')"
+          branch="rustle-sync-v$version"
+          [[ "$base" != "$branch" ]]
+          gh auth setup-git
+          clone="$RUNNER_TEMP/project-tap"
+          git clone --depth 1 --branch "$base" "https://github.com/$tap.git" "$clone"
+          python3 packaging/homebrew/check_tap_update.py --tag "$RELEASE_TAG" \
+            --current "$clone" --prepared "$RUNNER_TEMP/homebrew-update"
+          cd "$clone"
+          git switch --create "$branch"
+          mkdir -p Casks Formula
+          cp "$RUNNER_TEMP/homebrew-update/Casks/rustle-sync.rb" Casks/
+          cp "$RUNNER_TEMP/homebrew-update/Formula/rustle-sync-cli.rb" Formula/
+          git add -- Casks/rustle-sync.rb Formula/rustle-sync-cli.rb
+          if git diff --cached --quiet; then
+            echo "Tap already contains these exact definitions."
+            exit 0
+          fi
+          if git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
+            echo "::error::Tap update branch already exists; inspect the prior proposal."
+            exit 1
+          else
+            status=$?
+            [[ "$status" == 2 ]]  # Git returns 2 for no matching refs; fail on transport errors.
+          fi
+          git -c user.name="Rustle Sync release automation" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "Update Rustle Sync to $RELEASE_TAG"
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --repo "$tap" --head "$branch" --base "$base" \
+            --title "Update Rustle Sync to $RELEASE_TAG" \
+            --body "Prepared from verified stable release assets; Homebrew audits and macOS/Linux formula tests passed. Review the source, cask, and service acceptance checks before manually merging."
+
+  crates-verify:
+    name: Verify crate
+    needs: gate-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/verify-crate
+
+  crates-publish:
+    name: Publish to crates.io
+    needs: crates-verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the verified source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Publish rustle-sync
+        working-directory: rust
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::Set the CRATES_IO_TOKEN repository secret first."
+            exit 1
+          fi
+          cargo +stable publish --locked --registry crates-io
+
+  pypi-build:
+    name: Build Python distributions
+    needs: gate-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/build-python-dist
+
+  pypi-publish:
+    name: Publish to PyPI
+    needs: [gate-linux, pypi-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: pypi-${{ github.event.release.tag_name }}
+      cancel-in-progress: false
+    environment:
+      name: pypi
+      url: https://pypi.org/project/rustle-sync/
+    permissions:
+      id-token: write
+    steps:
+      - name: Download checked distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-distributions
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  container-python-build:
+    name: Build Python image (linux/${{ matrix.arch }})
+    needs: gate-linux
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/build-container
+        with:
+          implementation: python
+          arch: ${{ matrix.arch }}
+
+  container-python-publish:
+    name: Publish Python image to GHCR
+    needs: container-python-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/publish-container
+        with:
+          implementation: python
+
+  container-rust-build:
+    name: Build Rust image (linux/${{ matrix.arch }})
+    needs: gate-linux
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/build-container
+        with:
+          implementation: rust
+          arch: ${{ matrix.arch }}
+
+  container-rust-publish:
+    name: Publish Rust image to GHCR
+    needs: container-rust-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/publish-container
+        with:
+          implementation: rust
