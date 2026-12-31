@@ -205,7 +205,9 @@ impl WindowsInstallParent {
             if actual != data {
                 return Err(invalid("Windows stage verification failed"));
             }
-            if parent_id(&self.file)? != expected {
+            if parent_id(&self.file)? != expected
+                || parent_id(&open_parent(&self.path)?)? != expected
+            {
                 return Err(invalid("Windows destination identity changed"));
             }
             #[repr(C)]
@@ -213,19 +215,31 @@ impl WindowsInstallParent {
                 flags: u32,
                 root: *mut c_void,
                 length: u32,
-                name: [u16; 121],
+                name: [u16; 32768],
             }
             let mut record = Rename {
                 flags: 0,
-                root: self.file.as_raw_handle(),
+                root: std::ptr::null_mut(),
                 length: 0,
-                name: [0; 121],
+                name: [0; 32768],
             };
-            let name: Vec<u16> = destination.encode_utf16().collect();
+            // Native NTFS rejected Win32 FileRenameInfo with RootDirectory
+            // populated. Use an absolute volume GUID destination; the still
+            // pinned parent and repeated identity check prevent stale mapping.
+            let name: Vec<u16> = self
+                .path
+                .join(destination)
+                .to_str()
+                .ok_or_else(|| invalid("non-Unicode destination path"))?
+                .encode_utf16()
+                .collect();
+            if name.len() >= record.name.len() {
+                return Err(invalid("destination path exceeds native bound"));
+            }
             record.length = (name.len() * 2) as u32;
             record.name[..name.len()].copy_from_slice(&name);
             // SAFETY: repr(C) matches FILE_RENAME_INFO; the still-open directory
-            // handle resolves the leaf, and flags=0 never replaces a target.
+            // handle pins the parent, and flags=0 never replaces a target.
             let ok = unsafe {
                 SetFileInformationByHandle(
                     file.as_raw_handle(),
@@ -236,7 +250,11 @@ impl WindowsInstallParent {
                 )
             };
             if ok == 0 {
-                return Err(busy(io::Error::last_os_error()));
+                let error = busy(io::Error::last_os_error());
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("Windows stage rename failed: {error}"),
+                ));
             }
             Ok(())
         })();

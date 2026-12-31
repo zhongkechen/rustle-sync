@@ -156,19 +156,30 @@ class WindowsInstallParent:
                     raise OSError("Windows stage verification failed")
                 if _parent_id(kernel, self._handle) != expected_parent:
                     raise OSError("Windows destination identity changed")
+                reopened = _open(kernel, self._path, 0xA0, 3, 3, 0x02300000)
+                try:
+                    if _parent_id(kernel, reopened) != expected_parent:
+                        raise OSError("Windows destination path changed")
+                finally:
+                    kernel.CloseHandle(reopened)
                 # Rename the still-exclusive stage handle into the still-pinned
                 # directory. Native no-replace semantics are the final check.
-                encoded = destination.encode("utf-16-le")
+                # Win32 FileRenameInfo with a relative root returned ERROR_INVALID_PARAMETER
+                # on NTFS. Use its full volume GUID destination, never a drive alias.
+                encoded = str(self._path / destination).encode("utf-16-le")
 
                 class Rename(ctypes.Structure):
                     _fields_ = [("flags", wintypes.DWORD), ("root", wintypes.HANDLE),
                                 ("length", wintypes.DWORD),
                                 ("name", ctypes.c_ubyte * (len(encoded) + 2))]
 
-                record = Rename(0, self._handle, len(encoded))
+                record = Rename(0, None, len(encoded))
                 record.name[:len(encoded)] = encoded
                 if not kernel.SetFileInformationByHandle(handle, 3, ctypes.byref(record), ctypes.sizeof(record)):
-                    raise _error()
+                    error = _error()
+                    if isinstance(error, BlockingIOError):
+                        raise error
+                    raise OSError(f"Windows stage rename failed: {error}") from error
                 installed = True
             finally:
                 if not installed:

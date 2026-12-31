@@ -52,7 +52,7 @@ subset is supported by this first installation primitive.
 It creates a caller-selected, unique `rustle-stage-` name exclusively on
 that volume, writes and flushes the bytes, checks the bytes by reading the
 still-exclusive handle, and checks the directory identity again. Renaming the
-stage handle into the pinned directory uses native no-replace semantics; an
+stage handle into the still-pinned directory by its absolute volume GUID path uses native no-replace semantics; an
 existing destination, including one created concurrently, is untouched. A
 staging-name collision is also untouched. Sharing or byte-lock violations
 produce a pending/retry result; there is no hidden retry. Failed installation
