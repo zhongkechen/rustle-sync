@@ -231,6 +231,37 @@ Windows peer support from these policy tests. See Microsoft's
 [Win32 naming rules](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
 and [path limits](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation).
 
+**Windows server-path policy foundation (development only).** [#118](https://github.com/zhongkechen/rustle-sync/issues/118)
+builds on the ordinary filename component policy above. The shared vectors
+[`windows-server-paths.json`](../resources/test-vectors/windows-server-paths.json)
+exercise drive-absolute paths (`C:\Reports`), UNC paths with both server and share
+(`\\server\share\Reports`), spaces, Unicode and UTF-16 component limits. The
+lexical parser permits slash separators and a trailing separator but rejects
+drive-relative paths (`C:Reports`), root-relative paths, incomplete UNC paths,
+device namespaces, explicit extended path prefixes, empty interior components,
+dot segments and unrepresentable names. Its display helper strips an internal
+canonical drive or UNC extended prefix only after confirming the result is an
+ordinary representable path. Neither helper establishes physical containment,
+case/short-name identity or reparse-point safety; those require native
+handle-based filesystem checks (#112/#113). Do not treat these lexical tests as
+native Windows/UNC tests or enable the Windows daemon based on them.
+
+The legacy directory actions use the Windows lexical policy for explicit
+Windows inputs and display paths; the server still enforces its configured
+directory root. The add-share hint and reconnect prompt now request
+`/api/v2/client/suggestedfolderpath` instead of concatenating paths with the
+browser's separators. A missing or unsuitable default leaves the hint blank.
+A creation hint avoids existing directories; an `existing: true` reconnect
+hint selects only an existing ordinary child that is not another active share
+or daemon storage. Hints never create directories or authorize filesystem
+operations; the user can explicitly choose a different existing directory. The
+real browser workflow
+checks that an occupied default produces a distinct suggestion, manually
+reconnects to the original directory and verifies preserved data after restart.
+Native Windows access/capacity metrics, drive selection, UNC availability,
+overlap discovery through junctions, all REST/CLI/configuration entry points
+and real NTFS/SMB I/O remain open in #118.
+
 Standard folder registration and preference updates use the same REST preference parser: JSON booleans for flags and an integer from 0 to 4 for `transferpriority`. The canonical discovery fields `searchlan`, `searchdht`, `usetracker`, and `relay` take precedence over their aliases `search_lan`, `use_dht`, `use_tracker`, and `use_relay_server`. An initially paused share must not scan or synchronize before it is resumed. The management regression checks invalid registration, preference precedence, persistence after restart, and exact delivery only after resume.
 
 The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries) and is identified in the JSON report and CI Summary. When selecting only this case, the configured peer is not started or initialized. This result covers the target's boundary handling, not interoperability with the selected peer; `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.

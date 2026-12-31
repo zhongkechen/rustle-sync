@@ -5,6 +5,9 @@
 
 #[path = "../../rust/src/storage_lock.rs"]
 mod storage_lock;
+#[cfg(windows)]
+#[path = "../../rust/src/windows_file_io.rs"]
+mod windows_file_io;
 #[path = "../../rust/src/windows_identity.rs"]
 mod windows_identity;
 
@@ -14,6 +17,20 @@ use std::path::Path;
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     let mode = args.get(1).and_then(|arg| arg.to_str()).unwrap_or("");
+    if mode == "source-policy" {
+        for line in io::stdin().lock().lines() {
+            let line = line.unwrap();
+            let parts: Vec<_> = line.split_whitespace().collect();
+            println!(
+                "{}",
+                windows_identity::source_policy(
+                    parts[0].parse().unwrap(),
+                    parts[1].parse().unwrap()
+                )
+            );
+        }
+        return;
+    }
     if mode == "project" {
         let rows = io::stdin().lock().lines();
         for line in rows {
@@ -57,6 +74,36 @@ fn main() {
             observation.changed,
             stamp
         );
+        return;
+    }
+    #[cfg(windows)]
+    if mode == "read" || mode == "read-hold" {
+        let result = (|| -> io::Result<()> {
+            let mut source = windows_file_io::WindowsFileSource::open(Path::new(&args[2]))?;
+            let _pinned = source.observation();
+            if mode == "read-hold" {
+                println!("opened");
+                io::stdout().flush()?;
+                io::stdin().read_exact(&mut [0u8])?;
+            } else {
+                let mut pieces = Vec::new();
+                for pair in args[3..].chunks_exact(2) {
+                    let offset = pair[0].to_str().unwrap().parse().unwrap();
+                    let length = pair[1].to_str().unwrap().parse().unwrap();
+                    pieces.push(source.read_exact_at(offset, length)?);
+                }
+                println!("{pieces:?}");
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("source refused: {error}");
+            std::process::exit(match error.kind() {
+                io::ErrorKind::WouldBlock => 3,
+                io::ErrorKind::Unsupported => 5,
+                _ => 4,
+            });
+        }
         return;
     }
     if mode == "hold" || mode == "once" {

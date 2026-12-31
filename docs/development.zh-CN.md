@@ -182,6 +182,30 @@ UDP 测试在同一通配监听套接字上使用真实的 IPv4、IPv6 回环数
 参见 Microsoft 的 [Win32 命名规则](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
 和 [路径长度限制](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation)。
 
+**Windows 服务端路径策略基础（仅开发）。** [#118](https://github.com/zhongkechen/rustle-sync/issues/118)
+构建在上述普通文件名组件策略之上。共享向量
+[`windows-server-paths.json`](../resources/test-vectors/windows-server-paths.json)
+覆盖盘符绝对路径（`C:\Reports`）、同时含服务器和共享名的 UNC 路径
+（`\\server\share\Reports`）、空格、Unicode 及 UTF-16 组件长度限制。
+词法解析允许正斜杠分隔符和末尾分隔符，但拒绝盘符相对路径（`C:Reports`）、
+根相对路径、不完整 UNC 路径、设备命名空间、显式扩展路径前缀、内部空组件、
+点路径段和无法表示的名称。显示辅助函数仅在确认普通路径的名称可表示时，
+才从原生规范化后的盘符或 UNC 路径中去除内部扩展前缀。这两个辅助函数均
+不能证明物理目录归属、大小写/短名称标识或重解析点安全性，仍需基于原生句柄
+的文件系统检查（#112/#113）。不能以词法测试证明原生 Windows/UNC 支持，
+也不能因此启用 Windows daemon。
+
+旧版目录操作对显式 Windows 输入和显示路径应用上述词法策略；服务端继续限制
+配置的目录根。添加共享的路径提示和重新连接对话框现在请求
+`/api/v2/client/suggestedfolderpath`，不再由浏览器拼接路径分隔符。
+默认目录缺失或不适用时提示为空。创建建议路径会避开已有目录；带 `existing: true`
+的重新连接建议只选择存在的普通子目录，且不与其他已挂载共享或 daemon 存储重叠。
+建议路径仅供参考，不会创建目录或授权文件系统操作；用户仍可明确选择其他已有目录。
+真实浏览器流程验证默认位置已被占用时
+返回不同建议路径、手动重新连接原目录，以及重启后数据保留。
+Windows 原生访问权限和容量指标、盘符选择、UNC 可用性、通过 junction 检测
+重叠目录、所有 REST/CLI/配置入口以及真实 NTFS/SMB I/O 仍是 #118 的后续工作。
+
 标准共享的 REST 注册和偏好更新使用相同的偏好解析规则：开关使用 JSON 布尔值，`transferpriority` 使用 0 到 4 的整数。发现相关的规范字段 `searchlan`、`searchdht`、`usetracker` 和 `relay` 优先于别名 `search_lan`、`use_dht`、`use_tracker` 和 `use_relay_server`。初始暂停的共享在恢复前不得扫描或同步。管理回归用例验证无效注册、偏好优先级、重启后的持久化，以及恢复后才收到完整文件。
 
 签名清单回归由同一测试入口运行，使用 `--case test_large_signed_manifest_pages` 单独选中。即使接收端是 Rust，也请在安装了 `./python` 的 Python 环境中运行，以启动发送端测试夹具。夹具仅调整发送端的每页条目数（256、512 或 513），并在 JSON 报告和 CI Summary 中明确标注。只选中该用例时，不启动或初始化指定的对端。其结果只验证被测接收端处理分页边界的行为，不证明与指定对端互通；`test_large_standard_share_index_from_peer` 则使用指定的对端。单条网络记录仍受 16 MiB 限制，两种接收端还将一次清单拉取限制为 256 MiB 的规范编码元数据和 2,097,152 条记录。该总量上限可能使极大的索引暂缓同步，但不限制文件内容的大小。

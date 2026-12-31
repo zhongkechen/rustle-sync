@@ -8,8 +8,10 @@ on:
       - 'e2e/platform/**'
       - 'python/rustle_sync/storage_lock.py'
       - 'python/rustle_sync/windows_identity.py'
+      - 'python/rustle_sync/windows_file_io.py'
       - 'rust/src/storage_lock.rs'
       - 'rust/src/windows_identity.rs'
+      - 'rust/src/windows_file_io.rs'
   push:
     branches: [master]
     paths:
@@ -17,8 +19,10 @@ on:
       - 'e2e/platform/**'
       - 'python/rustle_sync/storage_lock.py'
       - 'python/rustle_sync/windows_identity.py'
+      - 'python/rustle_sync/windows_file_io.py'
       - 'rust/src/storage_lock.rs'
       - 'rust/src/windows_identity.rs'
+      - 'rust/src/windows_file_io.rs'
   workflow_dispatch:
 
 permissions:
@@ -46,7 +50,7 @@ jobs:
           rustup run stable rustc --version
           rustup run stable rustc --edition=2021 --target x86_64-pc-windows-msvc e2e/platform/windows_storage_probe.rs -o "$env:RUNNER_TEMP/storage-probe.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Cross-language contention, forced exit, and real NTFS identity
+      - name: Cross-language lock, native NTFS identity and source sharing
         shell: pwsh
         run: |
           $env:TEMP = $env:RUNNER_TEMP

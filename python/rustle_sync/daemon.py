@@ -11,6 +11,7 @@ import base64
 import ssl
 import logging
 import os
+import sys
 from pathlib import Path
 import re
 import secrets
@@ -75,6 +76,7 @@ from .tracker import (
 )
 from .tree import is_sync_path
 from .utp import UtpEndpoint
+from .volume import windows_component_error
 from .watch import DirectoryWatcher
 
 
@@ -1954,6 +1956,10 @@ class Node:
         validated = local_folder_label(name)
         if validated is None or validated != name:
             raise ManagementError("Invalid folder name")
+        if sys.platform == "win32" and windows_component_error(name.encode("utf-8")):
+            # Valid protocol labels may not have a local Windows equivalent.
+            # A linked share remains disconnected rather than rewritten.
+            return None
         with self.lock:
             base = self.path(self.default_path, existing=True)
             if base.is_relative_to(self.store.directory):
@@ -1978,10 +1984,26 @@ class Node:
                     return target
             return None
 
-    def suggested_folder_path(self, raw_name):
+    def suggested_folder_path(self, raw_name, *, existing=False):
         name = local_folder_label(raw_name)
         if name is None:
             raise ManagementError("Invalid folder name")
+        if existing:
+            # A reconnect hint must be usable as-is. Do not offer an
+            # uncreated suffixed directory, a link, or an overlapping share.
+            if sys.platform == "win32" and windows_component_error(name.encode("utf-8")):
+                raise ManagementError("Invalid folder name")
+            with self.lock:
+                base = self.path(self.default_path, existing=True)
+                candidate = base / name
+                if not candidate.is_symlink() and candidate.is_dir():
+                    try:
+                        target = self.folder_path(candidate)
+                    except ManagementError:
+                        target = None
+                    if target == candidate and target.parent == base:
+                        return target
+            raise ManagementError("No existing directory is available beneath the default folder path")
         result = self.available_folder_path(name)
         if result is None:
             raise ManagementError("No safe directory is available beneath the default folder path")
