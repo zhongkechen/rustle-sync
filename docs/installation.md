@@ -112,7 +112,7 @@ To build from a development checkout rather than use a release, see [Development
 
 ### Container images
 
-See [Quick Start — Docker](../README.md#docker-linux-amd64--arm64) for the ready-to-run `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1` (recommended) and `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` container commands. For a restartable Compose deployment, see [Docker Compose](#docker-compose).
+See [Quick Start — Docker](../README.md#docker-linux-amd64--arm64) for the ready-to-run `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1` (recommended) and `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` container commands. The default Web UI has no password, matching the macOS app. For a restartable Compose deployment, see [Docker Compose](#docker-compose).
 
 ## Running Modes
 
@@ -150,7 +150,7 @@ For long-running service deployment, the archive includes a [reference unit](../
 
 ## Docker Compose
 
-Save the following as `compose.yaml` in a dedicated deployment directory. It uses the published Rust `v0.6.1` image. Do not use `v0.6.0`: that tag's Linux `arm64` Rust image was published incorrectly. The image already runs as UID/GID `10001`, stores state in `/data`, and starts `serve --config /config/rustle-sync.json --storage /data --listen 0.0.0.0:36481 --http 0.0.0.0:8888`. Management listens on all interfaces inside the container so Docker can publish it; keep the host publish on loopback. Binding management to a non-loopback address requires credentials. The image defines no `HEALTHCHECK` and ships no HTTP client such as `curl`.
+Save the following as `compose.yaml` in a dedicated deployment directory. It uses the published Rust `v0.6.1` image. Do not use `v0.6.0`: that tag's Linux `arm64` Rust image was published incorrectly. The image already runs as UID/GID `10001`, stores state in `/data`, and starts `serve --config /config/rustle-sync.json --storage /data --listen 0.0.0.0:36481 --http 0.0.0.0:8888`. Management listens on all interfaces inside the container so Docker can publish it; keep the host publish on loopback. The default Web UI has no password, matching the macOS app. The image defines no `HEALTHCHECK` and ships no HTTP client such as `curl`.
 
 ```yaml
 name: rustle-sync
@@ -167,27 +167,21 @@ services:
       - "36481:36481/udp"
     volumes:
       - rustle-sync-data:/data
-      - ./rustle-config/rustle-sync.json:/config/rustle-sync.json:ro
       - ./shares:/shares
 
 volumes:
   rustle-sync-data:
 ```
 
-Create the config file and share directory before the first start. UID `10001` must be able to read the config and write `shares/`. A missing config path becomes a directory mount and the daemon cannot start.
+Create the share directory before the first start. UID `10001` must be able to write `shares/`. To load a custom startup file, create `rustle-config/rustle-sync.json` first and mount it at `/config/rustle-sync.json`; a missing config path becomes a directory mount and the daemon cannot start.
 
 ```sh
-install -d -m 700 rustle-config
 install -d shares
-password=$(openssl rand -hex 24)
-printf '{"directory_root":"/shares","webui":{"login":"admin","password":"%s"}}\n' "$password" \
-  > rustle-config/rustle-sync.json
-chmod 0644 rustle-config/rustle-sync.json
 sudo chown 10001:10001 shares
 docker compose up -d
 ```
 
-Open <http://127.0.0.1:8888/gui/> and sign in with username `admin` and the generated password. Port `8888` is management; port `36481` is peer sync. In the Web UI, add shares with the **container** path, for example `/shares/photos`. To use the Python image, change the image to `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` and keep a separate state volume. For remote management, keep the loopback publish and use `ssh -N -L 8888:127.0.0.1:8888 user@node.example.com`.
+Open <http://127.0.0.1:8888/gui/>. The Web UI has no password by default. Port `8888` is management; port `36481` is peer sync. In the Web UI, add shares with the **container** path, for example `/shares/photos`. To use the Python image, change the image to `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` and keep a separate state volume. For remote management, keep the loopback publish and use `ssh -N -L 8888:127.0.0.1:8888 user@node.example.com`. If you publish the Web UI beyond localhost or a trusted network, set a password in the mounted config, for example `"webui":{"login":"admin","password":"replace-with-a-private-password"}`.
 
 A new named volume inherits `/data` ownership from the image. If you bind-mount a host state directory instead, run `sudo chown -R 10001:10001` on that directory. The daemon also binds UDP `3838` for LAN discovery. Docker bridge networking does not reliably forward those LAN packets; use a known sync address or host networking. Host networking disables Compose port publishing, so override the command to `--http 127.0.0.1:8888` if you use it.
 
@@ -225,7 +219,7 @@ Both implementations validate the startup JSON before opening the state director
 
 Pass `--verbose` to `rustle-sync serve` when troubleshooting to emit additional connection, reconcile, and incoming file-offer summaries in daemon logs. Keep real share keys, passwords, and tokens out of shared log excerpts.
 
-Authentication is required to bind the management interface to a non-loopback address. Configure `webui.login` with a password, or use `webui.api_key` for REST requests. Use TLS or a controlled tunnel for remote management. Never commit real credentials.
+Authentication is required to bind the management interface to a non-loopback address, except for the official container images. Configure `webui.login` with a password, or use `webui.api_key` for REST requests. Use TLS or a controlled tunnel for remote management. Never commit real credentials.
 
 Management requests are handled with bounded concurrency: each daemon accepts at most 64 simultaneous management connections, and the Rust daemon processes at most 16 application requests at once. Accepted connections use a 5-second idle read/write timeout, and TLS handshakes use a 5-second deadline on the connection worker rather than the listening socket. A stalled client, incomplete upload, or handshake that never starts therefore cannot freeze the management API or graceful shutdown. Long-poll event requests are recognized after query and form decoding, including percent-encoded `action` values. Use a trusted network or a rate-limited reverse proxy if remote management is required.
 

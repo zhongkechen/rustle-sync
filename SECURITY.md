@@ -88,7 +88,7 @@ A missing defense that the [threat model](docs/threat-model.md) already describe
 ## Related documents
 
 - [Threat model](docs/threat-model.md)
-- [User manual](docs/user-manual.md)
+- [Documentation index](README.md#more-documentation)
 - [Installation and deployment](docs/installation.md)
 - [Configuration guide](docs/configuration.md)
 - [Hub guide](docs/rustle-sync-hub.md)

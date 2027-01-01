@@ -12,8 +12,12 @@ ENV PYTHONUNBUFFERED=1
 RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
     python -m pip install --no-cache-dir --no-index --find-links=/wheels rustle-sync
 RUN useradd --uid 10001 --user-group --home-dir /data --no-create-home --shell /usr/sbin/nologin rustle \
-    && install -d -o rustle -g rustle -m 0750 /data
+    && install -d -o rustle -g rustle -m 0750 /data \
+    && install -d -m 0755 /config \
+    && printf '{}\n' > /config/rustle-sync.json \
+    && chmod 0644 /config/rustle-sync.json
 ENV HOME=/data
+ENV RUSTLE_SYNC_CONTAINER=1
 LABEL io.github.zhongkechen.rustle-sync.implementation="python"
 WORKDIR /data
 USER 10001:10001

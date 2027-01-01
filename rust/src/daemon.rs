@@ -2381,6 +2381,12 @@ fn folder_view(
     view
 }
 
+pub(super) fn container_unauthenticated_management() -> bool {
+    // Official images set this so Docker-published loopback management can
+    // stay passwordless, matching the macOS app default.
+    std::env::var("RUSTLE_SYNC_CONTAINER").as_deref() == Ok("1")
+}
+
 fn loopback_host(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") || host == "[::1]" {
         return true;
@@ -3394,7 +3400,7 @@ pub fn serve(options: Options) -> Result<()> {
         .context("HTTP listener has no address")?;
     let auth = Arc::new(Management::new(web)?);
     ensure!(
-        address.ip().is_loopback() || auth.configured(),
+        address.ip().is_loopback() || auth.configured() || auth.container,
         "a non-loopback HTTP listener requires credentials"
     );
     let listener =

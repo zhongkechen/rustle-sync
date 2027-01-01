@@ -2,7 +2,7 @@
 
 English | [简体中文](management-api.zh-CN.md)
 
-Part of the [user manual](user-manual.md). These are Rustle Sync's management
+Part of the [documentation index](../README.md#more-documentation). These are Rustle Sync's management
 routes for a **running daemon**, not the peer protocol or the Python
 [one-shot Client API](../python/docs/python-api.md). The same management
 interface is used with either daemon. Use the documentation for the version
@@ -19,8 +19,10 @@ trusted certificate and authentication. See
 [deployment](installation.md#choose-how-peers-connect).
 
 - With no configured credentials, management access is limited to loopback.
-  If either management authentication mode is configured, authenticate even
-  from loopback.
+  Official container images also allow that passwordless mode for
+  Docker-forwarded requests whose `Host` header is loopback. If either
+  management authentication mode is configured, authenticate even from
+  loopback.
 - With `webui.login` and its password configured, use HTTP Basic
   authentication. The following command prompts for the password rather than
   including it in the command. Replace `admin` with the configured username.

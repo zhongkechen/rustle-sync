@@ -16,9 +16,13 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/rust/target/release/rustle-sync /usr/local/bin/rustle-sync
 RUN useradd --uid 10001 --user-group --home-dir /data --no-create-home --shell /usr/sbin/nologin rustle \
-    && install -d -o rustle -g rustle -m 0750 /data
+    && install -d -o rustle -g rustle -m 0750 /data \
+    && install -d -m 0755 /config \
+    && printf '{}\n' > /config/rustle-sync.json \
+    && chmod 0644 /config/rustle-sync.json
 ENV HOME=/data
 ENV MALLOC_ARENA_MAX=2
+ENV RUSTLE_SYNC_CONTAINER=1
 LABEL io.github.zhongkechen.rustle-sync.implementation="rust"
 WORKDIR /data
 USER 10001:10001

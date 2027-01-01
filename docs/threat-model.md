@@ -128,7 +128,7 @@ Tracker and Relay are **off by default** on each share (`folder_defaults.use_tra
 **Protected**
 
 - The management listener defaults to `127.0.0.1:8888`. The peer sync port is separate.
-- Binding management to a non-loopback address requires credentials (`webui.login` with a password, or `webui.api_key`).
+- Binding management to a non-loopback address requires credentials (`webui.login` with a password, or `webui.api_key`), except for the official container images, which listen on `0.0.0.0:8888` so Docker can publish the port.
 - If credentials are configured, authentication is required even from loopback.
 - Management requests with a different `Origin` are rejected.
 - REST tokens minted by `GET /token` last 30 minutes and are not renewed by use.
@@ -136,12 +136,12 @@ Tracker and Relay are **off by default** on each share (`folder_defaults.use_tra
 
 **Not protected**
 
-- With **no** configured credentials, management access is allowed from loopback. Loopback is not an access boundary on a shared computer.
+- With **no** configured credentials, management access is allowed from loopback. Loopback is not an access boundary on a shared computer. Official container images also allow that passwordless mode for Docker-forwarded requests whose `Host` header is loopback.
 - The management port must not be exposed publicly. Use an SSH tunnel, or configure authentication **and** TLS (or another trusted tunnel) for remote access.
 - `webui.force_https` enables TLS and does not itself provide authentication.
 - Compatible `webui.password_hash` values are a salted SHA-256 digest, not a modern password KDF, and are not a substitute for TLS.
 - Management API responses can contain share keys. Do not paste raw responses into issues.
-- The official container images listen on `0.0.0.0:8888` **inside** the container. Publish that port only as host loopback, for example `-p 127.0.0.1:8888:8888`.
+- The official container images listen on `0.0.0.0:8888` **inside** the container and have no Web UI password by default. Publish that port only as host loopback, for example `-p 127.0.0.1:8888:8888`. If the Web UI port is exposed beyond localhost or a trusted network, set a password.
 - [ADR 0006](adr/0006-web-ui-form-login.md) proposes a default Web UI login form. Neither daemon implements that proposal yet. Current password configurations use HTTP Basic authentication for the dashboard.
 
 ### Local state and storage
@@ -205,7 +205,7 @@ Do not treat a **Proposed** or **Draft** ADR as shipped behavior.
 ## Related documents
 
 - [Security policy](../SECURITY.md)
-- [User manual](user-manual.md)
+- [Documentation index](../README.md#more-documentation)
 - [Installation and deployment](installation.md)
 - [Hub guide](rustle-sync-hub.md)
 - [Configuration guide](configuration.md)

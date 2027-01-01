@@ -2,7 +2,7 @@
 
 English | [简体中文](cli-reference.zh-CN.md)
 
-Part of the [user manual](user-manual.md). The command shapes below are
+Part of the [documentation index](../README.md#more-documentation). The command shapes below are
 shared between the Rust and Python 0.6.1 executables. Rust also exposes a
 `help` subcommand at the top level and under `cli`; `--help` works in both.
 See [installation](installation.md#choose-an-installation), the
@@ -33,7 +33,7 @@ rustle-sync cli resume --help
 | `--config FILE` | — | Read startup JSON/JSONC; see the [configuration guide](configuration.md) and [field reference](configuration-reference.md). |
 | `--storage DIR` | .rustle-sync | Persistent state volume, one running node per directory. Overrides JSON storage_path. |
 | `--listen HOST:PORT` | 0.0.0.0:0 | Peer TCP listener, 0 auto-selects a port. Overrides JSON address and port. |
-| `--http HOST:PORT, --webui.listen HOST:PORT` | 127.0.0.1:8888 | Management HTTP(S) listener, not peer listener. Remote binding requires credentials. |
+| `--http HOST:PORT, --webui.listen HOST:PORT` | 127.0.0.1:8888 | Management HTTP(S) listener, not peer listener. Remote binding requires credentials, except for the official container images. |
 | `--interval SECONDS` | 600 | Periodic scan interval, 0.1–86400; overrides folder_rescan_interval. |
 | `--max-parallel-peers N` | 10 | 1–16 simultaneous outgoing peers per share; overrides JSON. |
 | `--link-url URL, --link-domain URL` | — | HTTP(S) share-link landing URL; link-domain is the legacy alias. A bare hostname uses HTTPS and /link. |

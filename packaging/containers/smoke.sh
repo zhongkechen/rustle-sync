@@ -26,12 +26,10 @@ if [[ -n $implementation ]]; then
   esac
 fi
 docker run --rm "$image" --help >/dev/null
+test "$(docker run --rm --entrypoint printenv "$image" RUSTLE_SYNC_CONTAINER)" = 1
 
 cid=
 config_dir=$(mktemp -d)
-password=$(openssl rand -hex 24)
-printf '{"webui":{"login":"smoke","password":"%s"}}\n' "$password" > "$config_dir/rustle-sync.json"
-chmod 0644 "$config_dir/rustle-sync.json"
 cleanup() {
   if [[ -n $cid ]]; then
     docker rm -fv "$cid" >/dev/null
@@ -56,6 +54,18 @@ verify() {
   return 1
 }
 
+# Default container start is passwordless, matching the macOS app.
+cid=$(docker run --detach --publish 127.0.0.1::8888 "$image")
+verify /gui/ /gui/app.js
+verify /gui/app.css 'body'
+verify /gui/app.js 'fetch('
+verify /api/v2/folders '"folders"'
+cleanup
+cid=
+
+password=$(openssl rand -hex 24)
+printf '{"webui":{"login":"smoke","password":"%s"}}\n' "$password" > "$config_dir/rustle-sync.json"
+chmod 0644 "$config_dir/rustle-sync.json"
 cid=$(docker run --detach --publish 127.0.0.1::8888 \
   --mount "type=bind,src=$config_dir/rustle-sync.json,dst=/config/rustle-sync.json,readonly" "$image")
 verify /gui/ /gui/app.js --user "smoke:$password"

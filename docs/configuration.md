@@ -2,7 +2,7 @@
 
 English | [简体中文](configuration.zh-CN.md)
 
-Part of the [user manual](user-manual.md). This guide explains the **startup
+Part of the [documentation index](../README.md#more-documentation). This guide explains the **startup
 configuration file** used by `rustle-sync serve`: where the file lives, how it
 is written, how it interacts with command-line flags, and how to apply changes.
 Per-key types, fresh-state defaults and allowed values stay in the
@@ -137,8 +137,8 @@ Keep the file readable only by the service account and administrators. Do not
 commit real keys, put them in process arguments, or paste `--print-config`
 output into issues. State copies can also contain readable keys; see the
 [threat model](threat-model.md). Binding management to a non-loopback address
-requires `webui.login` with a password, or `webui.api_key`. Use TLS or a
-controlled tunnel for remote management.
+requires `webui.login` with a password, or `webui.api_key`, except for the
+official container images. Use TLS or a controlled tunnel for remote management.
 
 `--dump-sample-config` writes empty credential placeholders in comments. Leave
 those fields commented until you insert private values.
@@ -321,6 +321,6 @@ Do not depend on the last row. Write only finite JSON numbers.
 - [CLI command reference](cli-reference.md)
 - [Hub guide](rustle-sync-hub.md)
 - [Threat model](threat-model.md)
-- [User manual](user-manual.md)
+- [Documentation index](../README.md#more-documentation)
 
 [Back to the documentation index](../README.md#more-documentation)

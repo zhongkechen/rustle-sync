@@ -124,6 +124,12 @@ def archive_view(root, item):
             "size": item.stamp[2], "reason": item.reason}
 
 
+def _container_management():
+    # Official images set this so Docker-published loopback management can
+    # stay passwordless, matching the macOS app default.
+    return os.environ.get("RUSTLE_SYNC_CONTAINER") == "1"
+
+
 def _is_loopback_host(host):
     if not host:
         return False
@@ -195,9 +201,10 @@ class ManagementServer(ThreadingHTTPServer):
         self.session_lock = Lock()
         self.sessions = {}
         self.legacy_diagnostic_cursors = {}
+        self.container = _container_management()
         if not _is_loopback_host(address[0]) and not (
             self.username and (self.password or self.password_hash) or self.api_key
-        ):
+        ) and not self.container:
             raise ValueError("A non-loopback management listener requires credentials")
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
@@ -299,7 +306,12 @@ class ManagementHandler(BaseHTTPRequestHandler):
                         return False
                 except ValueError:
                     return False
-            return _is_loopback_host(self.client_address[0])
+            # Docker publishes the container listener through a non-loopback
+            # client address even when the host port is bound to loopback.
+            return (
+                getattr(self.server, "container", False)
+                or _is_loopback_host(self.client_address[0])
+            )
         header = self.headers.get("Authorization", "")
         scheme, _, encoded = header.partition(" ")
         if scheme.lower() != "basic":
