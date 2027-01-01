@@ -989,15 +989,15 @@ def reconcile_inner(session):
         avail_match = "true" if remote_hash == availability else "false"
         if checkpoint_enabled and isinstance(remote_hash, bytes) and len(remote_hash) == folder.key.digest_size:
             observed = remote_hash
-        # Same-root selective readers with no local need do not refetch
-        # metadata merely because availability digests differ.
-        if checkpoint_enabled:
+        # A verified settlement can skip work while the local selection is
+        # idle. Compact counts still drive offers even when this peer has
+        # no local download demand.
+        same_settled_state = observed is not None and observed == previous and settled == availability
+        if remote_hash == availability:
+            idle_ready = True
+        elif same_settled_state:
             idle_ready = bool(folder.selective_idle(session.wire_tree))
             selective_idle = "true" if idle_ready else "false"
-            if remote_hash == availability:
-                idle_ready = True
-        elif remote_hash == availability:
-            idle_ready = True
         else:
             idle_ready = False
         if idle_ready:
@@ -1019,6 +1019,16 @@ def reconcile_inner(session):
                 counts = same_root_counts(session.tree, cached[1])
             if counts is not None:
                 return reconcile_same_root(session, channel, verifier, root, remote_hash, counts, public)
+            if checkpoint_enabled and folder.selective_idle(session.wire_tree):
+                # Same root and no local demand: do not download the file
+                # list merely because availability digests differ.
+                selective_idle = "true"
+                tunnel.mux(4, channel)
+                session.channels.pop(channel, None)
+                if observed is not None:
+                    folder.remember_availability(peer, root, observed, availability, False)
+                log.debug("Peer reconcile: root_match=true avail_match=%s mode=idle fetched=0", avail_match)
+                return session.advanced is None and not folder.config.service
             # An unusable summary may require compatibility fallback, but
             # never request metadata on the finished availability stream.
             tunnel.mux(4, channel)

@@ -1552,23 +1552,23 @@ impl Session {
                 };
             }
             // A digest-only observation is a scheduling hint, not a source of
-            // piece counts. Same-root selective readers with no local need do
-            // not refetch metadata merely because availability digests differ.
+            // piece counts. A previously verified settlement can skip work
+            // while the local selection is idle. Compact counts still drive
+            // offers even when this peer has no local download demand.
             let known_remote = cached.as_ref().is_some_and(|hint| hint.hash == remote_hash)
                 || checkpoint
                     .as_ref()
                     .is_some_and(|state| state.remote == remote_hash);
-            let local_idle = if checkpoint_enabled {
+            let same_settled_state = observed.is_some()
+                && checkpoint.as_ref().is_some_and(|state| {
+                    state.remote == remote_hash && state.settled.as_deref() == Some(hash)
+                });
+            let idle_ready = if remote_hash == hash {
+                true
+            } else if same_settled_state {
                 let ok = self.folder.selective_idle(&wire_tree)?;
                 selective_idle = if ok { "true" } else { "false" };
                 ok
-            } else {
-                false
-            };
-            let idle_ready = if remote_hash == hash {
-                true
-            } else if local_idle {
-                true
             } else {
                 false
             };
@@ -1630,6 +1630,28 @@ impl Session {
                     // The peer confirmed the digest we already recorded.
                     // Missing bits are not a compact-decode failure.
                     full_reason = "bitlist_missing_no_cache";
+                }
+                if checkpoint_enabled && self.folder.selective_idle(&wire_tree)? {
+                    // Same root and no local demand: do not download the
+                    // file list merely because availability digests differ.
+                    self.close(channel)?;
+                    self.apply_offers()?;
+                    if let Some(observed) = observed {
+                        self.folder.remember_availability(
+                            peer,
+                            root.clone(),
+                            observed,
+                            Some(hash.to_vec()),
+                            false,
+                        );
+                    }
+                    if self.verbose {
+                        eprintln!(
+                            "Peer reconcile: root_match=true avail_match={} mode=idle fetched=0",
+                            avail_match
+                        );
+                    }
+                    return Ok(self.idle_backoff && self.folder.key.advanced.is_none());
                 }
                 // The availability exchange is complete. A legacy peer may
                 // omit a usable bitlist; never query metadata on that same
@@ -3170,7 +3192,7 @@ mod tests {
             seed.tree()?.availability(&seed.key)?.0,
             receiver.tree()?.availability(&receiver.key)?.0
         );
-        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 0));
+        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 1));
         for _ in 0..2 {
             assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 0));
         }
@@ -3196,7 +3218,7 @@ mod tests {
         // A new remote availability snapshot invalidates the previous hint.
         assert!(receiver.select(&id, false, false)?);
         assert_eq!(receiver.tree()?.root(), root);
-        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 0));
+        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 1));
         assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 0));
         assert!(!receiver.root.join("live.txt").exists());
 

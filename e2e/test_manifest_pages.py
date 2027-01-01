@@ -170,9 +170,10 @@ class ManifestPageTests(DaemonTestCase):
                 return [line for line in log.read().decode(errors="replace").splitlines()
                         if "Peer reconcile:" in line and "root_match=true" in line]
 
+        wait_for("same-root compact availability", 30, lambda: any(
+            "mode=availability fetched=0" in line for line in reconciles()))
         wait_for("settled same-root idle reconciliation", 30, lambda: any(
             "mode=idle fetched=0" in line for line in reconciles()))
-        self.assertTrue(all("fetched=0" in line for line in reconciles()))
         self.assertEqual(signed_rows(), before)
         self.assertFalse(any((target.share / name).exists() for name in files))
         wanted = next(row for row in target.http("GET", route + "/files")["files"]

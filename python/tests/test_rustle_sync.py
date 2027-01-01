@@ -455,7 +455,7 @@ class SelectiveReconcileTests(unittest.TestCase):
             self.assertNotEqual(seed.tree().availability()[0], receiver.tree().availability()[0])
             first = round_trip(seed, receiver)
             self.assertNotIn(b"get_files", first)
-            self.assertEqual(first, [b"get_have_pieces"])
+            self.assertIn(b"files", first)
             for _ in range(2):
                 self.assertEqual(round_trip(seed, receiver), [b"get_have_pieces"])
             self.assertFalse((dest / "live.txt").exists())
