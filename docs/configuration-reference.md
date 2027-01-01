@@ -226,5 +226,5 @@ See [transfer settings](rustle-sync-usage.md#scanning-bandwidth-limits-and-resum
   original volume; an absent/replaced mount pauses synchronization.
 
 Review the [daemon deployment guide](rustle-sync-daemon.md), [Hub guide](rustle-sync-hub.md),
-[DHT privacy tradeoffs](adr/0007-dht-peer-discovery.md) and [user manual](user-manual.md)
-before configuring a service or opening network listeners.
+[DHT privacy tradeoffs](adr/0007-dht-peer-discovery.md), [threat model](threat-model.md)
+and [user manual](user-manual.md) before configuring a service or opening network listeners.

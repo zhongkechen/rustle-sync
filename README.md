@@ -87,6 +87,8 @@ Rustle Sync, Resilio Sync, and Syncthing all sync files between peers without re
 - [Command-line usage](python/docs/cli.md): shared Rust/Python `cli`, `decrypt`, and `migrate` commands (list, pull, resume, publish, delete, offline F-replica recovery, and state migration).
 - [Management HTTP API reference](docs/management-api.md): authenticated REST status, configuration, share and transfer automation.
 - [Python API](python/docs/python-api.md): use Rustle Sync from Python.
+- [Threat model](docs/threat-model.md): assets, trust boundaries, shipped protections, and known limitations.
+- [Security policy](SECURITY.md): supported versions and how to report a vulnerability privately.
 
 ### Development & contributing
 

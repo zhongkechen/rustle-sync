@@ -99,6 +99,9 @@ and [verify sync with two local nodes](rustle-sync-usage.md#verify-sync-with-two
 - [Self-hosted Hub](rustle-sync-hub.md): configure Tracker, Relay and HTTP
   discovery separately when direct connections are insufficient. Enable each
   desired mechanism on the share.
+- [Threat model](threat-model.md): what current releases protect, what they
+  do not protect, and deployment hardening. Report vulnerabilities privately
+  as described in the [security policy](../SECURITY.md).
 
 | Listener | Typical port | Exposure |
 | --- | --- | --- |

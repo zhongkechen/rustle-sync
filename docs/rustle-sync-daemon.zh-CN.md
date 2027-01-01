@@ -103,7 +103,7 @@ rustle-sync serve --config /path/to/config.json --print-config
 
 ## 接下来
 
-节点运行后，请看[日常使用指南](rustle-sync-usage.zh-CN.md)，从创建共享、用密钥加入到双节点验证。需要自建发现、中继或链接落地页时，另看 [Hub 指南](rustle-sync-hub.zh-CN.md)。
+节点运行后，请看[日常使用指南](rustle-sync-usage.zh-CN.md)，从创建共享、用密钥加入到双节点验证。需要自建发现、中继或链接落地页时，另看 [Hub 指南](rustle-sync-hub.zh-CN.md)。资产、信任边界与加固建议见[威胁模型](threat-model.zh-CN.md)。
 
 [返回文档目录](../README.zh-CN.md#更多详细文档)
 
