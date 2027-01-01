@@ -934,7 +934,11 @@ own output is valid.
 
 The sync cases change `.sync/IgnoreList` while the daemon is running and check that remote changes and deletions leave ignored local files intact. Ordinary updates and deletions must still arrive.
 
-The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes and verifies that obsolete per-piece caches are ignored. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
+The sequential complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes and verifies that obsolete per-piece caches are ignored. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
+
+The simultaneous complementary-source case is a **target-backed fixture**, not mixed-peer coverage: the publisher, two disposable source caches and receiver use the selected target executable. With the publisher stopped and both source routes installed together, `max_parallel_peers=2` permits two live TCP flows. Both have a byte budget smaller than their available half; before releasing either flow the receiver must have verified pieces of both parities and neither flow may have disconnected at its budget. Exact contents, the committed signature, staging cleanup and restart are checked. The sequential case remains separate.
+
+The three replacement safety cases cap the actual downstream TCP bytes after the original has been committed. The receiver must retain its original live path while verified replacement pieces are staged. The cases exercise uninterrupted completion, abrupt receiver termination followed by restart with the publisher offline, and an independent newer local edit while the remote version is held. They check archive contents, resume traffic and the local edit's propagation to the assisting peer.
 
 Both daemons use SQLite WAL with `synchronous=FULL` for the local state database.
 The daemon keeps a connection open while it holds the exclusive volume lock,
