@@ -43,6 +43,7 @@ pub(crate) struct ShareKey {
     pub(crate) password: Vec<u8>,
     pub(crate) signer: Option<SigningKey>,
     pub(crate) encryption: Option<[u8; 16]>,
+    #[cfg(unix)]
     pub(crate) advanced: Option<std::sync::Arc<crate::advanced::Advanced>>,
 }
 
@@ -89,10 +90,12 @@ impl ShareKey {
             password,
             signer,
             encryption,
+            #[cfg(unix)]
             advanced: None,
         })
     }
 
+    #[cfg(unix)]
     pub(crate) fn advanced(key: std::sync::Arc<crate::advanced::Advanced>) -> Self {
         Self {
             text: String::new(),
@@ -106,7 +109,11 @@ impl ShareKey {
     }
 
     pub(crate) fn can_write(&self) -> bool {
-        self.signer.is_some() || self.advanced.as_ref().is_some_and(|key| key.can_write())
+        #[cfg(unix)]
+        if let Some(key) = &self.advanced {
+            return self.signer.is_some() || key.can_write();
+        }
+        self.signer.is_some()
     }
 
     pub(crate) fn generate(version: Option<u8>, encrypted: Option<bool>) -> Result<Self> {
@@ -152,11 +159,11 @@ impl ShareKey {
     }
 
     pub(crate) fn digest_size(&self) -> usize {
+        #[cfg(unix)]
         if self.advanced.is_some() {
-            20
-        } else {
-            self.share.len()
+            return 20;
         }
+        self.share.len()
     }
 
     pub(crate) fn hash(&self, data: &[u8]) -> Vec<u8> {
@@ -195,14 +202,7 @@ impl ShareKey {
         } else {
             logical
         };
-        let signature = if let Some(advanced) = &self.advanced {
-            advanced.sign(&mut main)?
-        } else {
-            self.signer
-                .as_ref()
-                .context("share is read-only")?
-                .sign(&self.signed_payload(&main))
-        };
+        let signature = self.sign_manifest(&mut main)?;
         let have = if main.num("state")? == 1 {
             main.number_or("npieces", 0)?
         } else {
@@ -215,6 +215,18 @@ impl ShareKey {
         Ok(entry)
     }
 
+    fn sign_manifest(&self, main: &mut Value) -> Result<Signature> {
+        #[cfg(unix)]
+        if let Some(advanced) = &self.advanced {
+            return advanced.sign(main);
+        }
+        Ok(self
+            .signer
+            .as_ref()
+            .context("share is read-only")?
+            .sign(&self.signed_payload(main)))
+    }
+
     pub(crate) fn verify(&self, public: &VerifyingKey, entry: &Value) -> Result<()> {
         public.verify(
             &self.signed_payload(entry.field("main")?),
@@ -224,14 +236,14 @@ impl ShareKey {
     }
 
     pub(crate) fn verify_entry(&self, public: Option<&VerifyingKey>, entry: &Value) -> Result<()> {
+        #[cfg(unix)]
         if let Some(advanced) = &self.advanced {
-            advanced.verify(entry)
-        } else {
-            self.verify(
-                public.context("missing authorized public key for manifest")?,
-                entry,
-            )
+            return advanced.verify(entry);
         }
+        self.verify(
+            public.context("missing authorized public key for manifest")?,
+            entry,
+        )
     }
 
     pub(crate) fn wire_path(&self, path: &RelativePath) -> RelativePath {
@@ -545,6 +557,34 @@ mod tests {
         assert!(link_destination(&link, b"named/..").is_none());
         assert!(link_destination(&link, b"has\\separator").is_none());
         assert!(link_destination(&link, b"/").is_none());
+    }
+
+    #[test]
+    fn standard_signed_manifests_verify_and_reject_modified_entries() {
+        for version in [2, 4] {
+            let owner = ShareKey::generate(Some(version), None).unwrap();
+            let reader = ShareKey::parse(&owner.read_key()).unwrap();
+            let public = owner.signer.as_ref().unwrap().verifying_key();
+            let main = dict([
+                ("path", Value::List(vec![bytes("fixture")])),
+                ("state", int(1)),
+                ("npieces", int(1)),
+                ("size", int(7)),
+            ]);
+            let entry = owner.sign(main.clone()).unwrap();
+            let entry = decode(&encode(&entry)).unwrap();
+            assert!(owner.can_write());
+            assert!(!reader.can_write());
+            assert!(reader.sign(main.clone()).is_err());
+            assert!(reader.verify_entry(None, &entry).is_err());
+            let authorized = reader.verify_public(public.as_bytes()).unwrap();
+            reader.verify_entry(Some(&authorized), &entry).unwrap();
+            let mut modified = entry.clone();
+            let mut changed = modified.field("main").unwrap().clone();
+            changed.put("size", int(8));
+            modified.put("main", changed);
+            assert!(reader.verify_entry(Some(&authorized), &modified).is_err());
+        }
     }
 
     #[test]

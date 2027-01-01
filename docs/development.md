@@ -48,8 +48,12 @@ a wheel into a disposable directory, installs it outside the checkout and
 verifies the executable's version, help and command discovery, configuration
 inspection, exact bundled resources, and installed cryptography/SQLite authentication
 and schema/reopen checks. The installed wheel also runs the portable signed
-manifest/piece metadata, directory pagination, ignore and version-order tests.
-POSIX ownership and native piece-cache storage fail explicitly when unavailable;
+manifest/piece metadata, directory pagination, ignore, version ordering and
+shared state-record tests. The latter use the real SQL record methods and
+canonical schema in an in-memory database (not the native on-disk initializer),
+including signed entries, selections, preserved extension fields and root-identity
+record validation. POSIX ownership, native piece-cache storage, on-disk daemon
+state and POSIX root observation fail explicitly when unavailable;
 this does not enable Windows synchronization. Runtime operations explicitly refuse
 to run before accessing state or starting network listeners. The Windows
 bootstrap workflow does not replace existing Linux/macOS gates or publish a
@@ -65,7 +69,9 @@ with PowerShell 7, Python 3.13, rustup, MSVC build tools and Perl installed, exe
 
 The script stages canonical Rust assets, SQL schema, TLS parameters and test
 vectors; builds and tests with `x86_64-pc-windows-msvc` and locked dependencies;
-checks the archive resource bytes and PE architecture; then runs the actual
+runs the existing platform-neutral bencode, standard share-key, hash/AES and
+signed manifest tests (including tamper rejection) on Windows; checks the archive
+resource bytes and PE architecture; then runs the actual
 release-mode executable outside the checkout. The build uses target-scoped
 `-C target-feature=+crt-static` for the MSVC C runtime and verifies the ordinary
 and delay-loaded PE import tables in both executable variants against an explicit
