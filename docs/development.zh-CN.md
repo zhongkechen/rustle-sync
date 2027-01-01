@@ -45,7 +45,9 @@ Windows x64 runner 在全新环境中构建并安装 Python wheel。使用 Power
 即使 Git 将符号链接检出为普通文件，该脚本也会从 `resources/` 复制唯一的
 Web UI 资源、SQLite 建表脚本以及 TLS 参数。脚本在临时目录中构建 wheel，
 在源码目录之外安装，并验证可执行文件的版本、帮助、子命令发现、配置检查以及
-打包资源的完整字节内容，并实际验证已安装的 cryptography/SQLite 认证及建表和重新打开。运行时操作在访问状态目录或启动网络监听之前明确拒绝执行。
+打包资源的完整字节内容，并实际验证已安装的 cryptography/SQLite 认证及建表和重新打开。已安装 wheel 还运行
+签名清单、分片元数据、目录分页、忽略规则和版本顺序的可移植实现测试。POSIX 所有者
+同步及原生分片缓存存储不可用时明确拒绝，并未启用 Windows 同步。运行时操作在访问状态目录或启动网络监听之前明确拒绝执行。
 Windows 基础验证工作流不替代现有的 Linux/macOS 必需检查，也不发布版本。
 
 Windows MSVC Rust **配置检查基础版** 与 Unix 守护进程共用命令行参数定义及启动配置
@@ -57,7 +59,9 @@ Windows MSVC Rust **配置检查基础版** 与 Unix 守护进程共用命令行
 
 脚本复制规范 Rust 前端资源、SQL 建表脚本、TLS 参数及测试向量，使用锁定依赖和
 `x86_64-pc-windows-msvc` 工具链构建及测试，验证源码包资源与 PE 架构，并在源码
-目录之外运行实际 Release 模式可执行文件。支持帮助、版本和启动配置检查；同步
+目录之外运行实际 Release 模式可执行文件。使用目标级 `-C target-feature=+crt-static`
+静态链接 MSVC C 运行库，并校验两个可执行文件变体的普通及延迟加载 PE 导入表，仅允许
+明确列出的 Windows 系统库。支持帮助、版本、五个子命令的帮助和启动配置检查；同步
 操作在读取状态、密钥或绑定端口前明确拒绝执行。脚本另行使用
 `--features windows-native-deps-probe` 构建实际可执行文件的开发验证版本，
 采用锁定的 OpenSSL 绑定和 vendored 源码（Cargo.lock 新增的 `openssl-src` crate），
@@ -66,9 +70,9 @@ Windows MSVC Rust **配置检查基础版** 与 Unix 守护进程共用命令行
 及 Perl，验证版本不使用 NASM，避免额外构建依赖。将仅有可执行文件的副本移至空目录，
 使用只包含系统路径的 PATH 运行，检查依赖符号实际属于该可执行文件、AES-GCM
 及篡改拒绝、验证过的本地 TLS 连接、规范 SQLite schema 建表和重新打开，并清理临时
-数据库。不会更改普通配置检查版及开发 ZIP，也不会安装或发布正式版本。托管 runner
-的空目录及系统 PATH 并不等同于未安装 MSVC 运行库的全新 Windows 虚拟机，该安装
-验收仍需单独进行。
+数据库。两个可执行文件均拒绝直接或延迟加载额外 MSVC 运行库、OpenSSL 及 SQLite DLL，
+并以系统 PATH 运行；ZIP 仍为开发版，不安装或发布正式版本。这是更强的依赖证据，
+并不等同于全新 Windows 虚拟机安装验收；完整运行及干净机器的验收仍需单独进行。
 完整 Windows 同步后端、文件系统与网络操作和原生互操作验证仍由
 [#109](https://github.com/zhongkechen/rustle-sync/issues/109) 跟进。
 

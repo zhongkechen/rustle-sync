@@ -2,9 +2,17 @@
 
 """POSIX ownership and permission records for signed file and directory metadata."""
 
-import grp
 import os
-import pwd
+
+_POSIX_ACL_AVAILABLE = os.name == "posix"
+if _POSIX_ACL_AVAILABLE:
+    import grp
+    import pwd
+
+
+def _require_posix_acl():
+    if not _POSIX_ACL_AVAILABLE:
+        raise NotImplementedError("POSIX ownership synchronization is not supported on this platform")
 
 
 def _account_name(lookup, identifier):
@@ -19,6 +27,7 @@ def _account_name(lookup, identifier):
 def publication_acl(status, mode):
     if not mode:
         return None
+    _require_posix_acl()
     user = _account_name(pwd.getpwuid, status.st_uid)
     group = _account_name(grp.getgrgid, status.st_gid)
     # Numeric mapping preserves both name keys even when lookup fails.
@@ -67,6 +76,7 @@ def resolve_acl(main, mode):
         user, group = item.get(b"un"), item.get(b"gn")
         if any(not isinstance(name, bytes) or b"\0" in name for name in (user, group)):
             raise ValueError("Invalid POSIX account name")
+        _require_posix_acl()
         if mode == 2:
             uid = _local_id(pwd.getpwnam, user)
             gid = _local_id(grp.getgrnam, group)
@@ -77,6 +87,7 @@ def resolve_acl(main, mode):
 
 
 def apply_owner(fd, acl):
+    _require_posix_acl()
     uid, gid = acl
     status = os.fstat(fd)
     if (status.st_uid, status.st_gid) != (uid, gid):
