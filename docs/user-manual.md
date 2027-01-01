@@ -22,7 +22,7 @@ for the versions deployed. Never run two daemons on the same state volume.
 | Apple Silicon Mac desktop | [macOS app and bundled CLI](../README.md#macos-app-apple-silicon--m-series-only) |
 | Linux/macOS, using Python | [Python 3.13+ / PyPI](../README.md#python-package-pypi) |
 | Build your own native executable | [crates.io](../README.md#rust-package-cratesio) or [source checkout](development.md#set-up-a-checkout) |
-| Linux containers | [Version-tagged GHCR images](../README.md#docker-linux-amd64--arm64) and [Docker Compose](rustle-sync-daemon.md#docker-compose) |
+| Linux containers | [Version-tagged GHCR images](../README.md#docker-linux-amd64--arm64) and [Docker Compose](installation.md#docker-compose) |
 | Homebrew | The [project tap](https://github.com/zhongkechen/homebrew-tap) publishes stable releases as a menu bar app cask for Apple Silicon and a standalone Rust CLI formula for macOS and Linux. |
 | Windows | Native support is still [tracked separately](https://github.com/zhongkechen/rustle-sync/issues/109); not a supported deployment target yet |
 
@@ -81,20 +81,21 @@ and [verify sync with two local nodes](rustle-sync-usage.md#verify-sync-with-two
 
 ## Deploy and configure
 
-- [Daemon startup and systemd](rustle-sync-daemon.md#standalone-linux-binary-and-systemd):
+- [Daemon startup and systemd](installation.md#standalone-linux-binary-and-systemd):
   dedicated non-root service account and a private persistent state directory.
-- [Container deployment](rustle-sync-daemon.md#docker-compose): persist `/data`, keep
+- [Container deployment](installation.md#docker-compose): persist `/data`, keep
   the config mount read-only, give UID 10001 access only to intended shares,
   and keep management on host loopback. The shorter `docker run` form is in
   the [README Quick Start](../README.md#docker-linux-amd64--arm64).
-- [Startup JSON and validation](rustle-sync-daemon.md#startup-configuration):
-  use `serve --dump-sample-config` for a commented template and
+- [Configuration guide](configuration.md): file locations, JSONC syntax,
+  precedence, secrets, validation, reload behaviour and annotated examples.
+  Use `serve --dump-sample-config` for a commented template and
   `serve --config config.json --print-config` to validate it. Do not log
   output containing credentials. Explicit startup CLI options override JSON;
   existing persisted share settings are managed through the Web UI or API.
 - [Complete startup field reference](configuration-reference.md): types, fresh-state defaults,
   startup vs persisted settings, aliases and transport/management security notes.
-- [Remote management and peer discovery](rustle-sync-daemon.md#choose-how-peers-connect):
+- [Remote management and peer discovery](installation.md#choose-how-peers-connect):
   use loopback management and an SSH tunnel, or explicitly configure
   authentication and TLS for remote access. Keep the state and configuration
   private. Restrict `directory_root` to the folders this service should manage.
@@ -151,5 +152,5 @@ in-place downgrade is safe.
 If a share reports an inaccessible or replaced root, restore the original
 mount rather than generating a new marker or deleting state. If moving the
 directory intentionally, verify the files before explicitly reconnecting the
-share. See [mount-loss safety](rustle-sync-daemon.md) and
+share. See [mount-loss safety](installation.md#mount-loss-safety) and
 [troubleshooting](rustle-sync-usage.md#diagnose-and-report-sync-issues).

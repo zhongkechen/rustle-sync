@@ -33,7 +33,7 @@ The example base address is `http://127.0.0.1:8888/api/v2`. Use the actual
 management address and port, not the peer TCP/uTP port. On a remote node,
 prefer a loopback listener with an SSH tunnel, or configured HTTPS with a
 trusted certificate and authentication. See
-[deployment](rustle-sync-daemon.md#choose-how-peers-connect).
+[deployment](installation.md#choose-how-peers-connect).
 
 - With no configured credentials, management access is limited to loopback.
   If either management authentication mode is configured, authenticate even

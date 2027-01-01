@@ -14,7 +14,7 @@
 | Apple Silicon Mac 桌面 | [macOS 应用及内置 CLI](../README.zh-CN.md#macos-应用仅支持-m-系列处理器) |
 | Linux/macOS，使用 Python | [Python 3.13+ / PyPI](../README.zh-CN.md#python-包pypi) |
 | 自行编译原生程序 | [crates.io](../README.zh-CN.md#rust-包cratesio) 或[源码构建](development.zh-CN.md#开发入口) |
-| Linux 容器 | [带版本标签的 GHCR 镜像](../README.zh-CN.md#dockerlinux-amd64--arm64) 与 [Docker Compose](rustle-sync-daemon.zh-CN.md#docker-compose) |
+| Linux 容器 | [带版本标签的 GHCR 镜像](../README.zh-CN.md#dockerlinux-amd64--arm64) 与 [Docker Compose](installation.zh-CN.md#docker-compose) |
 | Homebrew | [项目 tap](https://github.com/zhongkechen/homebrew-tap) 提供稳定版，包括适用于 Apple Silicon 的菜单栏应用 cask，以及适用于 macOS 和 Linux 的独立 Rust CLI formula。 |
 | Windows | 原生支持仍在[单独跟踪](https://github.com/zhongkechen/rustle-sync/issues/109)，目前尚非受支持的部署目标 |
 
@@ -57,11 +57,11 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 
 ## 部署与配置
 
-- [守护进程与 systemd](rustle-sync-daemon.zh-CN.md#linux-独立二进制与-systemd)：使用专用非 root 服务账户与私有持久状态目录。
-- [容器部署](rustle-sync-daemon.zh-CN.md#docker-compose)：持久化 `/data`，只读挂载配置，仅授予 UID 10001 对所需共享目录的权限，并把管理端口保持在宿主机回环地址。较短的 `docker run` 写法见 [README 快速开始](../README.zh-CN.md#dockerlinux-amd64--arm64)。
-- [启动 JSON 与校验](rustle-sync-daemon.zh-CN.md#启动配置)：用 `serve --dump-sample-config` 生成带注释的模板，用 `serve --config config.json --print-config` 校验；不要记录包含凭据的输出。显式启动命令行选项覆盖 JSON，已经持久保存的共享设置通过 Web UI 或 API 管理。
+- [守护进程与 systemd](installation.zh-CN.md#linux-独立二进制与-systemd)：使用专用非 root 服务账户与私有持久状态目录。
+- [容器部署](installation.zh-CN.md#docker-compose)：持久化 `/data`，只读挂载配置，仅授予 UID 10001 对所需共享目录的权限，并把管理端口保持在宿主机回环地址。较短的 `docker run` 写法见 [README 快速开始](../README.zh-CN.md#dockerlinux-amd64--arm64)。
+- [配置指南](configuration.zh-CN.md)：文件位置、JSONC 语法、优先级、凭据、校验、重载行为及带注释示例。用 `serve --dump-sample-config` 生成带注释的模板，用 `serve --config config.json --print-config` 校验；不要记录包含凭据的输出。显式启动命令行选项覆盖 JSON，已经持久保存的共享设置通过 Web UI 或 API 管理。
 - [启动配置完整字段参考](configuration-reference.zh-CN.md)：类型、全新状态默认值、启动与持久化设置、别名及安全说明。
-- [远程管理及对端发现](rustle-sync-daemon.zh-CN.md#选择对端连接方式)：管理界面保持回环监听并通过 SSH 隧道访问，或显式配置认证及 TLS。保护状态和配置，限制 `directory_root` 到服务应管理的目录。
+- [远程管理及对端发现](installation.zh-CN.md#选择对端连接方式)：管理界面保持回环监听并通过 SSH 隧道访问，或显式配置认证及 TLS。保护状态和配置，限制 `directory_root` 到服务应管理的目录。
 - [自托管 Hub](rustle-sync-hub.zh-CN.md)：直接连接不足时，可分别配置 Tracker、中继和 HTTP 发现，并在每个共享上按需开启。
 - [威胁模型](threat-model.zh-CN.md)：当前版本保护什么、不保护什么，以及部署加固建议。请按[安全策略](../SECURITY.zh-CN.md)私下报告漏洞。
 
@@ -96,4 +96,4 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 
 升级前正常停止守护进程（如 systemd 服务、应用或容器），在停止期间制作配置文件、私有状态目录和全部受管理文件及副本元数据的一致备份。像保护凭据一样保护状态副本。通过所选渠道安装对应版本并校验程序版本，使用原状态与挂载路径重新启动。确认设备身份、共享状态、对端连接以及文件内容后，再用于重要数据。如需回滚，先停止新版本，使用升级前对应备份，而不是假定可直接降级。
 
-若共享报告根目录无法访问或已被替换，请恢复原挂载，不要生成新的标记或删除状态。如果有意移动目录，应先确认文件内容完整，再显式重新连接共享。参见[挂载丢失保护](rustle-sync-daemon.zh-CN.md)与[问题排查](rustle-sync-usage.zh-CN.md#排查与报告同步问题)。
+若共享报告根目录无法访问或已被替换，请恢复原挂载，不要生成新的标记或删除状态。如果有意移动目录，应先确认文件内容完整，再显式重新连接共享。参见[挂载丢失保护](installation.zh-CN.md#挂载丢失保护)与[问题排查](rustle-sync-usage.zh-CN.md#排查与报告同步问题)。
