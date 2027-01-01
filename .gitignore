@@ -10,3 +10,6 @@ __pycache__/
 /python/dist/
 /.build/
 /.swiftpm/
+/rustle-config/
+/shares/
+/backup/

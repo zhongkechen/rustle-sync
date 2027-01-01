@@ -43,6 +43,85 @@ rustle-sync hub \
 
 `--public-host` 改的是 `/sync.conf` 公告的主机名，不是监听地址或端口。IPv4 监听为通配地址且未设置该参数时，会公告 `127.0.0.1`。使用 NAT 或容器端口转发时，要保证公告端口对客户端可达；HTTP 反向代理不会自动开放 Tracker 和中继端口。需要公告 IPv6 地址时可用 `--public-host6`。`--refresh` 控制客户端刷新服务地址的间隔（默认 3600 秒）；`--peer-ttl` 控制 Tracker 注册的有效时间（默认 600 秒）。
 
+## Docker Compose
+
+把下面的内容保存为专用 Hub 目录中的 `compose.yaml`。它使用与[守护进程 Compose 示例](rustle-sync-daemon.zh-CN.md#docker-compose)相同的 Rust `v0.6.1` 镜像。守护进程上的共享在你启用之前不会使用 Tracker 和 Relay。除非传入 `--no-tracker` 或 `--no-relay`，`rustle-sync hub` 会在 TCP/UDP `3000` 启动 Tracker，并在 TCP `3001` 启动 Relay。本示例默认关闭这两个监听，并且只把 HTTP `8080` 发布到宿主机回环地址。
+
+```yaml
+name: rustle-sync-hub
+
+services:
+  hub:
+    image: ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1
+    container_name: rustle-sync-hub
+    restart: unless-stopped
+    user: "10001:10001"
+    command:
+      - hub
+      - --no-tracker
+      - --no-relay
+      - --conf
+      - 0.0.0.0:8080
+    ports:
+      - "127.0.0.1:8080:8080"
+```
+
+```sh
+docker compose up -d
+curl -fsS http://127.0.0.1:8080/sync.conf
+curl -fsS http://127.0.0.1:8080/link -o /dev/null
+```
+
+关闭 Tracker 和 Relay 后，`/sync.conf` 会返回空的 `trackers` 与 `relays` 列表。若要对端互相发现或中继，改用下面的服务定义：
+
+```yaml
+name: rustle-sync-hub
+
+services:
+  hub:
+    image: ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1
+    container_name: rustle-sync-hub
+    restart: unless-stopped
+    user: "10001:10001"
+    command:
+      - hub
+      - --tracker
+      - 0.0.0.0:3000
+      - --relay
+      - 0.0.0.0:3001
+      - --conf
+      - 0.0.0.0:8080
+      - --public-host
+      - hub.example.com
+    ports:
+      - "3000:3000/tcp"
+      - "3000:3000/udp"
+      - "3001:3001/tcp"
+      - "127.0.0.1:8080:8080"
+```
+
+把 `hub.example.com` 换成每个对端都能解析的名称。然后在需要使用它们的共享上启用 Tracker 和 Relay。可选 DHT 引导需要 `--dht 0.0.0.0:6881` 以及发布 UDP `6881`。请让 Hub HTTP 保持在回环地址，由反向代理终止 TLS；Hub 本身不终止 TLS。通过代理发布 HTTP 不会自动开放 Tracker 或 Relay。
+
+```caddy
+hub.example.com {
+  reverse_proxy 127.0.0.1:8080
+}
+```
+
+```nginx
+server {
+  listen 443 ssl;
+  server_name hub.example.com;
+  # 在此配置 ssl_certificate 与 ssl_certificate_key。
+  location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+  }
+}
+```
+
+若其他主机必须在没有代理的情况下访问 `/sync.conf`，请把发布改为 `8080:8080`，而不是回环映射，并把该端口限制给你的对端。升级时先停止服务，修改镜像标签，再拉取并重新启动。用 `docker compose logs -f hub` 查看日志。
+
 ## 让守护进程使用 Hub
 
 先从**另一台主机**访问 `/sync.conf`，核对返回的服务地址是否可达。把下面的字段合并到每个节点已有的 JSON 中，再用 `rustle-sync serve --config /path/to/config.json` 重启。示例用的是受信网络内的 HTTP 监听：

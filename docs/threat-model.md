@@ -180,7 +180,7 @@ Do not treat a **Proposed** or **Draft** ADR as shipped behavior.
 ## Deployment hardening
 
 - Bind management to loopback. Do not publish the management port on a public interface.
-- For containers, keep `-p 127.0.0.1:8888:8888` (or an equivalent loopback publish). Persist `/data`. Mount only the directories UID 10001 should read or write.
+- For containers, keep `-p 127.0.0.1:8888:8888` (or an equivalent loopback publish). Persist `/data`. Mount only the directories UID 10001 should read or write. The Compose example in [daemon deployment](rustle-sync-daemon.md#docker-compose) follows the same rules.
 - Give the daemon a dedicated non-root account. Restrict the state directory and configuration file to that account and administrators.
 - Set `directory_root` to the folders this service should manage.
 - Leave Tracker, Relay, public DHT bootstrap, and UPnP off unless you intend to use them. `use_upnp` defaults to `false`.

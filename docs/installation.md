@@ -96,7 +96,7 @@ To build from a development checkout rather than use a release, see [Development
 
 ### Container images
 
-See [Quick Start — Docker](../README.md#docker-linux-amd64--arm64) for the ready-to-run `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1` (recommended) and `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` container commands.
+See [Quick Start — Docker](../README.md#docker-linux-amd64--arm64) for the ready-to-run `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1` (recommended) and `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` container commands. For a restartable Compose deployment, see [daemon Docker Compose](rustle-sync-daemon.md#docker-compose) and [Hub Docker Compose](rustle-sync-hub.md#docker-compose).
 
 ## Running Modes
 

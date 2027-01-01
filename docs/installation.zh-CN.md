@@ -96,7 +96,7 @@ rustle-sync --version
 
 ### 容器镜像
 
-可直接使用的 `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1`（推荐）与 `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` 启动命令请参见 [README 快速开始 — Docker](../README.zh-CN.md#dockerlinux-amd64--arm64)。
+可直接使用的 `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1`（推荐）与 `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` 启动命令请参见 [README 快速开始 — Docker](../README.zh-CN.md#dockerlinux-amd64--arm64)。可重启的 Compose 部署见[守护进程 Docker Compose](rustle-sync-daemon.zh-CN.md#docker-compose)和 [Hub Docker Compose](rustle-sync-hub.zh-CN.md#docker-compose)。
 
 ## 运行模式
 
