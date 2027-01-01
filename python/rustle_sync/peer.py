@@ -945,6 +945,7 @@ def reconcile_inner(session):
     peer = tunnel.remote_peer
     avail_match = "na"
     selective_idle = "na"
+    full_reason = "root_mismatch" if not root_match else "same_root_counts_unavailable"
     if root_match:
         availability, local_bits = session.tree.availability()
         previous, settled, advertised = (folder.availability_checkpoint(peer, root) if checkpoint_enabled
@@ -952,7 +953,15 @@ def reconcile_inner(session):
         plain_standard = isinstance(folder.key, StandardKey) and folder.key.kind in ("A", "B")
         compact_enabled = plain_standard
         cached = folder.peer_bitlist(peer, root) if plain_standard else None
-        known = cached[0] if cached else bytes(digest_size) if compact_enabled else previous or bytes(digest_size)
+        if cached:
+            known = cached[0]
+        elif checkpoint_enabled and previous:
+            # Compare against this peer's previously observed digest.
+            known = previous
+        elif compact_enabled or checkpoint_enabled:
+            known = bytes(digest_size)
+        else:
+            known = previous or bytes(digest_size)
         tunnel.message(channel, {b"m": b"get_have_pieces", b"prev_hash": known})
         response = tunnel.expect(channel, b"have_pieces")
         remote_hash = response[b"hash"]
@@ -963,24 +972,32 @@ def reconcile_inner(session):
         if plain_standard and b"bitlist" in response:
             try:
                 bits = availability_bits(root, response, hash_fn=folder.key.hash_fn, digest_size=digest_size)
-                counts = same_root_counts(session.tree, bits)
             except (ValueError, TypeError, KeyError):
-                pass
+                full_reason = "bitlist_hash_mismatch"
             else:
-                session.seen_remote_availability = (root, remote_hash)
-                folder.remember_peer_bitlist(peer, root, remote_hash, bits)
+                try:
+                    counts = same_root_counts(session.tree, bits)
+                except (ValueError, TypeError, KeyError):
+                    full_reason = "bitlist_decode_error"
+                else:
+                    session.seen_remote_availability = (root, remote_hash)
+                    folder.remember_peer_bitlist(peer, root, remote_hash, bits)
+        elif compact_enabled:
+            known_remote = ((cached and cached[0] == remote_hash)
+                            or (previous and previous == remote_hash))
+            full_reason = "bitlist_missing_no_cache" if known_remote or previous or cached else "no_checkpoint"
         avail_match = "true" if remote_hash == availability else "false"
         if checkpoint_enabled and isinstance(remote_hash, bytes) and len(remote_hash) == folder.key.digest_size:
             observed = remote_hash
-        # A digest-only observation is a scheduling hint, not piece counts.
-        # A verified full fallback may settle this exact peer/root/digest
-        # while the local selection is idle.
-        same_settled_state = observed is not None and observed == previous and settled == availability
-        if remote_hash == availability:
-            idle_ready = True
-        elif same_settled_state:
+        # Same-root selective readers with no local need do not refetch
+        # metadata merely because availability digests differ.
+        if checkpoint_enabled:
             idle_ready = bool(folder.selective_idle(session.wire_tree))
             selective_idle = "true" if idle_ready else "false"
+            if remote_hash == availability:
+                idle_ready = True
+        elif remote_hash == availability:
+            idle_ready = True
         else:
             idle_ready = False
         if idle_ready:
@@ -1013,6 +1030,7 @@ def reconcile_inner(session):
             # The full fallback independently verifies the manifest.
             if not root_match:
                 observed = None
+                full_reason = "root_mismatch"
     elif checkpoint_enabled:
         folder.availability_checkpoint(peer, root)  # Discard a hint for a different manifest.
     # Do not allocate concurrent full manifests for an empty-selection
@@ -1155,7 +1173,7 @@ def reconcile_inner(session):
         folder.remember_availability(peer, root, observed, settled, settled is not None and bool(offers))
     detail = f' inc_err="{inc_err}"' if inc_err is not None else ""
     log.debug(
-        "Peer reconcile: dir=%s root_match=%s avail_match=%s selective_idle=%s local=%d mode=%s fetched=%d offers=%d avail_only=%s attempted=%s ms=%d%s",
+        "Peer reconcile: dir=%s root_match=%s avail_match=%s selective_idle=%s local=%d mode=%s fetched=%d offers=%d avail_only=%s attempted=%s reason=%s ms=%d%s",
         "in" if session.incoming else "out",
         str(root_match).lower(),
         avail_match,
@@ -1166,6 +1184,7 @@ def reconcile_inner(session):
         len(offers),
         str(availability_only).lower(),
         str(attempted).lower(),
+        full_reason,
         int((time.monotonic() - started) * 1000),
         detail,
     )

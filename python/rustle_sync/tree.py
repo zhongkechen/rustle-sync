@@ -89,16 +89,25 @@ class Tree:
         for path in self._ordered_paths:
             entry = self.entries[path]
             main = entry[b"main"]
-            available = main[b"state"] == 1 and entry.get(b"have", 0) == main.get(b"npieces", 0)
+            have = entry.get(b"have", 0)
+            pieces = main.get(b"npieces", 0)
+            live = main[b"state"] == 1
+            available = live and have == pieces
             partial = self.partials.get(path)
-            if partial and not available:
+            # Not-selected content is advertised as unavailable even when
+            # local pieces are complete, empty, or partial.
+            if live and path in self.unselected:
+                bits.append(8)
+            elif available:
+                bits.append(1)
+            elif have == 0:
+                bits.append(2)
+            elif partial and live and have > 0:
                 bits.append(4)
                 bits.extend(pack("<I", len(partial)))
                 bits.extend(self.hash_fn(piece_bitmap(main[b"npieces"], partial, padded=True))[:4])
             else:
-                # v4 distinguishes intentionally unselected data from a
-                # wanted file with no pieces. The signed main is unchanged.
-                bits.append(1 if available else 8 if path in self.unselected else 2)
+                bits.append(2)
         return (self.hash_fn(self.root + bits) if bits else self.hash_fn(b"")), bytes(bits)
 
     def remaining_children(self, path, offset):

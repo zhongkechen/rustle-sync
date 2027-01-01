@@ -93,6 +93,8 @@ struct DiffBudget {
 
 /// Decode one digest-associated v4 entry. The caller checks complete
 /// bitlist consumption. Unlike signed metadata, this is a source hint.
+/// The low nibble is the base state; extra bits 0x10/0x20/0x40 do not
+/// change record length. 0x08 means the peer is not advertising pieces.
 fn read_availability_count(main: &Value, bits: &[u8], offset: &mut usize) -> Result<i64> {
     let count = main.number_or("npieces", 0)?;
     let state = main.num("state")?;
@@ -101,10 +103,10 @@ fn read_availability_count(main: &Value, bits: &[u8], offset: &mut usize) -> Res
         .get(*offset)
         .context("truncated availability bitlist")?;
     *offset += 1;
-    Ok(match flag {
+    Ok(match flag & 0x0f {
         1 if state == 1 => count,
-        2 if state == 2 || count > 0 => 0,
-        8 if state == 1 && count > 0 && matches!(main.num("type")?, 1 | 5) => 0,
+        2 => 0,
+        8 => 0,
         4 if state == 1 && bits.len().saturating_sub(*offset) >= 8 => {
             let have = i64::from(u32::from_le_bytes(bits[*offset..*offset + 4].try_into()?));
             *offset += 8;
@@ -113,6 +115,21 @@ fn read_availability_count(main: &Value, bits: &[u8], offset: &mut usize) -> Res
         }
         _ => bail!("invalid availability flag"),
     })
+}
+
+fn availability_summary_reason(
+    tree: &Tree,
+    key: &crate::crypto::ShareKey,
+    hash: &[u8],
+    bits: &[u8],
+) -> &'static str {
+    if bits.is_empty() || hash.len() != key.digest_size() {
+        return "bitlist_missing_no_cache";
+    }
+    if key.hash(&[tree.root(), bits].concat()) != hash {
+        return "bitlist_hash_mismatch";
+    }
+    "bitlist_decode_error"
 }
 
 /// Check the complete compact summary against the authenticated, same-root
@@ -188,6 +205,8 @@ pub(crate) struct Session {
     offered_entries: usize,
     #[cfg(test)]
     omit_availability_bitlist: bool,
+    #[cfg(test)]
+    availability_flag_or: u8,
     #[cfg(test)]
     availability_only_streams: bool,
 }
@@ -339,6 +358,8 @@ impl Session {
             offered_entries: 0,
             #[cfg(test)]
             omit_availability_bitlist: false,
+            #[cfg(test)]
+            availability_flag_or: 0,
             #[cfg(test)]
             availability_only_streams: false,
         }
@@ -1033,6 +1054,22 @@ impl Session {
                         .as_ref()
                         .context("availability request preceded root request")?;
                     let (hash, bits) = tree.availability(&self.folder.key)?;
+                    #[cfg(test)]
+                    let (hash, bits) = if self.availability_flag_or == 0 {
+                        (hash.to_vec(), bits.to_vec())
+                    } else {
+                        let mut mutated = bits.to_vec();
+                        let mut offset = 0;
+                        while offset < mutated.len() {
+                            let base = mutated[offset] & 0x0f;
+                            mutated[offset] |= self.availability_flag_or;
+                            offset += if base == 4 { 9 } else { 1 };
+                        }
+                        let digest = self.folder.key.hash(&[tree.root(), &mutated].concat());
+                        (digest, mutated)
+                    };
+                    #[cfg(not(test))]
+                    let (hash, bits) = (hash.to_vec(), bits.to_vec());
                     let previous = message
                         .get("prev_hash")
                         .cloned()
@@ -1061,16 +1098,16 @@ impl Session {
                     }
                     let mut result = dict([
                         ("m", bytes(b"have_pieces")),
-                        ("hash", bytes(hash)),
+                        ("hash", bytes(&hash)),
                         ("prev_hash", reverse),
                     ]);
-                    if !bits.is_empty() && previous.bytes()? != hash {
+                    if !bits.is_empty() && previous.bytes()? != hash.as_slice() {
                         #[cfg(test)]
                         if self.omit_availability_bitlist {
                             self.tunnel.message(id, &result)?;
                             return Ok(true);
                         }
-                        result.put("bitlist", bytes(bits));
+                        result.put("bitlist", bytes(&bits));
                     }
                     result
                 }
@@ -1417,6 +1454,11 @@ impl Session {
         let mut observed = None;
         let mut avail_match = "na";
         let mut selective_idle = "na";
+        let mut full_reason = if root_match {
+            "same_root_counts_unavailable"
+        } else {
+            "root_mismatch"
+        };
         if root_match {
             let (hash, local_bits) = tree.availability(&self.folder.key)?;
             let compact_enabled = matches!(self.folder.key.kind, b'A' | b'B');
@@ -1427,15 +1469,12 @@ impl Session {
             };
             let previous = if let Some(ref cached) = cached {
                 cached.hash.clone()
-            } else if compact_enabled {
-                // A hash-only checkpoint cannot supply the missing counts
-                // after eviction. Ask for the summary again, not the tree.
+            } else if let Some(state) = checkpoint.as_ref() {
+                // Compare against this peer's previously observed digest,
+                // not against our own local availability.
+                state.remote.clone()
+            } else if compact_enabled || checkpoint_enabled {
                 vec![0; self.folder.key.digest_size()]
-            } else if checkpoint_enabled {
-                checkpoint.as_ref().map_or_else(
-                    || vec![0; self.folder.key.digest_size()],
-                    |state| state.remote.clone(),
-                )
             } else {
                 hash.to_vec()
             };
@@ -1473,9 +1512,8 @@ impl Session {
             let supplied = response.data("bitlist").ok();
             let validated = if matches!(self.folder.key.kind, b'A' | b'B') {
                 supplied.and_then(|bits| {
-                    same_root_counts(&tree, &self.folder.key, remote_hash, bits)
-                        .ok()
-                        .map(|counts| {
+                    match same_root_counts(&tree, &self.folder.key, remote_hash, bits) {
+                        Ok(counts) => {
                             self.seen_remote_availability =
                                 Some((root.clone(), remote_hash.to_vec()));
                             self.folder.remember_peer_bitlist(
@@ -1484,25 +1522,53 @@ impl Session {
                                 remote_hash,
                                 Arc::from(bits),
                             );
-                            counts
-                        })
+                            Some(counts)
+                        }
+                        Err(_) => {
+                            full_reason = availability_summary_reason(
+                                &tree,
+                                &self.folder.key,
+                                remote_hash,
+                                bits,
+                            );
+                            None
+                        }
+                    }
                 })
             } else {
                 None
             };
+            if supplied.is_none() && validated.is_none() && compact_enabled {
+                full_reason = if cached.as_ref().is_some_and(|hint| hint.hash == remote_hash)
+                    || checkpoint
+                        .as_ref()
+                        .is_some_and(|state| state.remote == remote_hash)
+                {
+                    "bitlist_missing_no_cache"
+                } else if checkpoint.is_none() && cached.is_none() {
+                    "no_checkpoint"
+                } else {
+                    "bitlist_missing_no_cache"
+                };
+            }
             // A digest-only observation is a scheduling hint, not a source of
-            // piece counts. A previously verified full fallback can settle
-            // this exact peer/root/digest while the local selection is idle.
-            let same_settled_state = observed.is_some()
-                && checkpoint.as_ref().is_some_and(|state| {
-                    state.remote == remote_hash && state.settled.as_deref() == Some(hash)
-                });
-            let idle_ready = if remote_hash == hash {
-                true
-            } else if same_settled_state {
+            // piece counts. Same-root selective readers with no local need do
+            // not refetch metadata merely because availability digests differ.
+            let known_remote = cached.as_ref().is_some_and(|hint| hint.hash == remote_hash)
+                || checkpoint
+                    .as_ref()
+                    .is_some_and(|state| state.remote == remote_hash);
+            let local_idle = if checkpoint_enabled {
                 let ok = self.folder.selective_idle(&wire_tree)?;
                 selective_idle = if ok { "true" } else { "false" };
                 ok
+            } else {
+                false
+            };
+            let idle_ready = if remote_hash == hash {
+                true
+            } else if local_idle {
+                true
             } else {
                 false
             };
@@ -1535,11 +1601,13 @@ impl Session {
                 return Ok(self.idle_backoff && self.folder.key.advanced.is_none());
             }
             if compact_enabled {
+                let hash_only = response.get("bitlist").is_none();
                 let counts = validated.or_else(|| {
                     // Hash-only responses can reuse only a validated bitlist
                     // from this exact peer and root, never local have counts.
-                    if response.get("bitlist").is_none() {
+                    if hash_only {
                         cached
+                            .as_ref()
                             .filter(|hint| hint.hash == remote_hash)
                             .and_then(|hint| {
                                 same_root_counts(&tree, &self.folder.key, remote_hash, &hint.bits)
@@ -1558,6 +1626,11 @@ impl Session {
                         counts,
                     );
                 }
+                if hash_only && known_remote {
+                    // The peer confirmed the digest we already recorded.
+                    // Missing bits are not a compact-decode failure.
+                    full_reason = "bitlist_missing_no_cache";
+                }
                 // The availability exchange is complete. A legacy peer may
                 // omit a usable bitlist; never query metadata on that same
                 // substream. Start a fresh authenticated snapshot instead.
@@ -1569,6 +1642,7 @@ impl Session {
                 // never treats an unvalidated bitlist as piece counts.
                 if !root_match {
                     observed = None;
+                    full_reason = "root_mismatch";
                 }
             }
         }
@@ -1695,7 +1769,7 @@ impl Session {
                 .map(|reason| format!(" inc_err=\"{reason}\""))
                 .unwrap_or_default();
             eprintln!(
-                "Peer reconcile: transport={} dir={} root_match={} avail_match={} selective_idle={} local={} mode={} fetched={} offers={} avail_only={} attempted={} ms={}{}",
+                "Peer reconcile: transport={} dir={} root_match={} avail_match={} selective_idle={} local={} mode={} fetched={} offers={} avail_only={} attempted={} reason={} ms={}{}",
                 self.tunnel.transport(),
                 if self.incoming { "in" } else { "out" },
                 root_match,
@@ -1707,6 +1781,7 @@ impl Session {
                 offers.len(),
                 availability_only,
                 attempted,
+                full_reason,
                 started.elapsed().as_millis(),
                 detail
             );
@@ -3095,7 +3170,7 @@ mod tests {
             seed.tree()?.availability(&seed.key)?.0,
             receiver.tree()?.availability(&receiver.key)?.0
         );
-        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 1));
+        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 0));
         for _ in 0..2 {
             assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 0));
         }
@@ -3121,7 +3196,7 @@ mod tests {
         // A new remote availability snapshot invalidates the previous hint.
         assert!(receiver.select(&id, false, false)?);
         assert_eq!(receiver.tree()?.root(), root);
-        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 1));
+        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 0));
         assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 0));
         assert!(!receiver.root.join("live.txt").exists());
 
@@ -3442,19 +3517,19 @@ mod tests {
         // An unknown peer with a hash-only response cannot reuse another
         // peer's compact availability or manufacture a source.
         omit_bitlist.set(true);
-        assert_eq!(round([4; 20], true)?, (1, vec![vec![0; 20]]));
+        assert_eq!(round([4; 20], true)?, (0, vec![vec![0; 20]]));
         assert!(!dest.join("live.txt").exists());
-        // The first verified fallback settles only the observed digest for
-        // this peer, even without compact counts. Repeated connections must
-        // not pull the same signed manifest indefinitely.
+        // Hash-only replies reuse this peer's observed digest. Repeated
+        // connections must not pull the same signed manifest.
+        let omitted_hash = full.availability(&owner.key)?.0.to_vec();
         for _ in 0..4 {
-            assert_eq!(round([4; 20], true)?, (0, vec![vec![0; 20]]));
+            assert_eq!(round([4; 20], true)?, (0, vec![omitted_hash.clone()]));
         }
         assert!(receiver.peer_bitlist([4; 20], full.root()).is_none());
-        assert_eq!(round([4; 20], false)?, (1, vec![vec![0; 20]]));
-        assert_eq!(round([4; 20], false)?, (0, vec![vec![0; 20]]));
-        assert_eq!(round([4; 20], true)?, (1, vec![vec![0; 20]]));
-        assert_eq!(round([4; 20], true)?, (0, vec![vec![0; 20]]));
+        assert_eq!(round([4; 20], false)?.0, 0);
+        assert_eq!(round([4; 20], false)?.0, 0);
+        assert_eq!(round([4; 20], true)?.0, 0);
+        assert_eq!(round([4; 20], true)?.0, 0);
         omit_bitlist.set(false);
         assert_eq!(round([2; 20], false)?, (0, vec![remote_hash.clone()]));
         let paused_hash = owner.key.hash(&[full.root(), &[2, 2]].concat());
@@ -3466,7 +3541,7 @@ mod tests {
         omit_bitlist.set(true);
         // A newly selected file must invalidate even a settled legacy
         // checkpoint; a verified fallback must fetch the wanted bytes.
-        assert_eq!(round([4; 20], true)?, (1, vec![vec![0; 20]]));
+        assert_eq!(round([4; 20], true)?, (1, vec![omitted_hash]));
         assert_eq!(std::fs::read(dest.join("live.txt"))?, contents);
         omit_bitlist.set(false);
         assert_eq!(round([2; 20], true)?, (0, vec![remote_hash]));
@@ -3499,6 +3574,86 @@ mod tests {
         assert_eq!(round([2; 20], true)?.0, 0);
         assert_eq!(std::fs::read(dest.join("compat.txt"))?, b"fallback");
         assert_eq!(std::fs::read(dest.join("new.txt"))?, b"new signed manifest");
+        Ok(())
+    }
+
+    #[test]
+    fn same_root_flagged_availability_does_not_refetch_manifest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&source)?;
+        std::fs::create_dir(&dest)?;
+        std::fs::create_dir(source.join("dir"))?;
+        std::fs::write(source.join("dir").join("empty.txt"), b"")?;
+        std::fs::write(source.join("live.txt"), b"kept unselected")?;
+
+        let key = ShareKey::generate(Some(2), None)?;
+        let read = ShareKey::parse(&key.read_key())?;
+        let owner = Arc::new(Folder::new(
+            source,
+            key,
+            dir.path().join("source-index"),
+            [2; 20],
+            false,
+            Default::default(),
+        )?);
+        owner.scan()?;
+        let full = owner.tree()?;
+        let receiver = Arc::new(Folder::new(
+            dest.clone(),
+            read,
+            dir.path().join("dest-index"),
+            [1; 20],
+            false,
+            crate::folder::Preferences {
+                selective: true,
+                ..Default::default()
+            },
+        )?);
+
+        let round = |flag_or: u8| -> Result<usize> {
+            let (mut client, mut server) = crate::wire::test_tunnels(&owner.key.share)?;
+            client.local = [1; 20];
+            client.remote = [2; 20];
+            server.local = [2; 20];
+            server.remote = [1; 20];
+            let paused = Arc::new(AtomicBool::new(false));
+            let mut responder = Session::new(
+                server,
+                Arc::clone(&owner),
+                paused.clone(),
+                Arc::new(Rates::new(0, 0)?),
+            );
+            responder.availability_flag_or = flag_or;
+            responder.availability_only_streams = true;
+            let responder = std::thread::spawn(move || {
+                while responder.dispatch().is_ok() {}
+                responder.manifest_requests
+            });
+            let mut session = Session::new(
+                client,
+                Arc::clone(&receiver),
+                paused,
+                Arc::new(Rates::new(0, 0)?),
+            );
+            let result = session.reconcile();
+            drop(session);
+            let fetched = responder.join().expect("peer responder panicked");
+            result?;
+            Ok(fetched)
+        };
+
+        assert_eq!(round(0)?, 1);
+        assert_eq!(receiver.tree()?.root(), full.root());
+        assert_ne!(
+            receiver.tree()?.availability(&receiver.key)?.0,
+            full.availability(&owner.key)?.0
+        );
+        for _ in 0..5 {
+            assert_eq!(round(0x70)?, 0);
+        }
+        assert!(!dest.join("live.txt").exists());
         Ok(())
     }
 

@@ -1105,11 +1105,12 @@ class Folder:
                     not self.sync_extended_attributes or not self.streams.includes(disk_p[-1])
                 ):
                     continue
-                if main[b"state"] == 1 and main[b"type"] in (1, 5) and main.get(b"npieces"):
-                    available = allow_upload and record.stamp is not None and record.info is not None and (
-                        self.present is not None and self.present.get(wire_p) == record.stamp
-                    )
-                    entry[b"have"] = main[b"npieces"] if available else 0
+                if main[b"state"] == 1 and main[b"type"] in (1, 5):
+                    if main.get(b"npieces"):
+                        available = allow_upload and record.stamp is not None and record.info is not None and (
+                            self.present is not None and self.present.get(wire_p) == record.stamp
+                        )
+                        entry[b"have"] = main[b"npieces"] if available else 0
                     if not self.wanted(config, disk_p, selected=selected, excluded=excluded):
                         unselected.add(wire_p)
                 entries[wire_p] = entry
