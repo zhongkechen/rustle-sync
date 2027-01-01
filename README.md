@@ -18,12 +18,11 @@ Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool.
 
 ![Rustle Sync demo: create an encrypted share, copy the key, paste it on another device, and sync files](docs/assets/demo.gif)
 
-- **Create or join a share easily.** Choose a folder to create a share key. On another device, simply paste the key and choose a local folder to join, with no separate device pairing. The key grants read-only or read-write access.
+- **Create or join a share easily.** Choose a folder to create a share key. On another device, simply paste the key and choose a local folder to join, with no separate device pairing. The key grants read-only or read-write access. [Advanced shares](docs/rustle-sync-usage.md#advanced-sharing) add per-member approval, roles, and revocation.
 - **Send files once.** Create an expiring link without setting up a permanent share.
 - **Resume interrupted transfers.** Pick up where you left off, even from another peer that has the same file version.
-- **Selective sync.** Sync only the files you need. You can also keep a ciphertext-only replica or restore older versions when archiving is enabled.
+- **Selective sync.** Sync only the files you need, with ignore rules and Web UI selective downloads. Optional `.rsls` placeholders on Linux and macOS show files that have not been downloaded yet. You can also restore older versions when archiving is enabled.
 - **Connect across networks.** Discover peers on your local network or host your own discovery and relay service when direct connections aren't possible.
-- **Interoperate with some Resilio Sync standard shares.** Connect directly to a known peer to pull or publish files.
 
 ## Quick Start
 
@@ -63,11 +62,8 @@ The directory path is on the machine running the daemon. For share types, known 
 Choose Rustle Sync when you want peer-to-peer folder sync that you can inspect, run without a vendor cloud account, and join with a share key.
 
 - **You can read and run the code.** Rustle Sync is open source under [MPL-2.0](LICENSE). The Python implementation is used for feature validation; the [Rust implementation](rust/README.md) is the production daemon. The project is actively adding features and filling out that Rust implementation.
-- **You can join a folder without pairing devices.** A standard share key grants read-only or read-write access. [Advanced shares](docs/rustle-sync-usage.md#advanced-sharing) add per-member approval, roles, and revocation.
 - **You do not need vendor discovery or relay servers.** Peers can connect on the LAN or by known address. Tracker and relay stay off until you run a [self-hosted Hub](docs/rustle-sync-hub.md). Per-folder [BEP 5 DHT](docs/adr/0007-dht-peer-discovery.md) is opt-in, with self-hosted bootstrap and no default public seeds.
-- **You can keep only the files you need.** Ignore rules and Web UI selective downloads are supported. Optional `.rsls` placeholders on Linux and macOS show files that have not been downloaded yet.
 - **You can store ciphertext on a host that should not decrypt it.** An F key lets that peer keep and forward ciphertext without the folder key.
-- **You can send files once.** An expiring link transfers files without creating a permanent share.
 - **You can connect to some existing Resilio Sync standard shares.** Direct connections to a known peer can pull or publish files for supported share types.
 - **Direct transports today are TCP and [uTP v1 (BEP 29)](https://www.bittorrent.org/beps/bep_0029.html).** QUIC is planned in [ADR 0008](docs/adr/0008-quic-direct-transport.md). Full post-quantum protection is planned in [ADR 0002](docs/adr/0002-hybrid-post-quantum-transport.md) and [ADR 0003](docs/adr/0003-encrypted-shares-and-ciphertext-replicas.md).
 
