@@ -86,7 +86,6 @@ Rustle Sync, Resilio Sync, and Syncthing all sync files between peers without re
 - [Installation and running modes](docs/installation.md): standalone Linux binary, macOS app details, Homebrew, PyPI, crates.io, Daemon mode, and Hub mode.
 - [Deploy the daemon](docs/rustle-sync-daemon.md): configure a sync node, listeners, state, management authentication, and [Docker Compose](docs/rustle-sync-daemon.md#docker-compose).
 - [Use a running node](docs/rustle-sync-usage.md): create and join shares, download selectively, restore files, and verify sync with two local nodes.
-- [Advanced sharing](docs/rustle-sync-usage.md#advanced-sharing): invitations, approvals, and per-member permissions.
 - [Hub guide](docs/rustle-sync-hub.md): self-host Tracker, Relay, DHT bootstrap, the share-link landing page, and [Docker Compose](docs/rustle-sync-hub.md#docker-compose).
 - [Command-line usage](python/docs/cli.md): shared Rust/Python `cli`, `decrypt`, and `migrate` commands (list, pull, resume, publish, delete, offline F-replica recovery, and state migration).
 - [API reference](docs/management-api.md): management HTTP API (authentication, REST status, configuration, shares and transfers) and the Python Client API.
