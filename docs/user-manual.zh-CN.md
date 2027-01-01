@@ -63,6 +63,7 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 - [启动配置完整字段参考](configuration-reference.zh-CN.md)：类型、全新状态默认值、启动与持久化设置、别名及安全说明。
 - [远程管理及对端发现](rustle-sync-daemon.zh-CN.md#选择对端连接方式)：管理界面保持回环监听并通过 SSH 隧道访问，或显式配置认证及 TLS。保护状态和配置，限制 `directory_root` 到服务应管理的目录。
 - [自托管 Hub](rustle-sync-hub.zh-CN.md)：直接连接不足时，可分别配置 Tracker、中继和 HTTP 发现，并在每个共享上按需开启。
+- [威胁模型](threat-model.zh-CN.md)：当前版本保护什么、不保护什么，以及部署加固建议。请按[安全策略](../SECURITY.zh-CN.md)私下报告漏洞。
 
 | 监听服务 | 常用端口 | 开放范围 |
 | --- | --- | --- |

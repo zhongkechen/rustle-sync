@@ -182,4 +182,4 @@ JSONC 支持行注释和块注释。采用 JSON 布尔及数字类型（勿使�
 - `.sync/Archive`：按配置保留被替换或删除的旧版本；使用归档界面恢复，不要直接修改服务数据。
 - `.sync/ID` 是身份验证凭据，不是配置。和原卷一起保留；挂载消失或被替换时会暂停同步。
 
-部署服务或开放网络监听前，请阅读[守护进程部署](rustle-sync-daemon.zh-CN.md)、[Hub 指南](rustle-sync-hub.zh-CN.md)、[DHT 隐私取舍](adr/0007-dht-peer-discovery.md)及[用户手册](user-manual.zh-CN.md)。
+部署服务或开放网络监听前，请阅读[守护进程部署](rustle-sync-daemon.zh-CN.md)、[Hub 指南](rustle-sync-hub.zh-CN.md)、[DHT 隐私取舍](adr/0007-dht-peer-discovery.zh-CN.md)、[威胁模型](threat-model.zh-CN.md)及[用户手册](user-manual.zh-CN.md)。

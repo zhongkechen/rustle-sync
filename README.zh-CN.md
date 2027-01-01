@@ -87,6 +87,8 @@ Rustle Sync、Resilio Sync 和 Syncthing 都可在对端之间同步文件，无
 - [命令行用法](python/docs/cli.zh-CN.md)：Rust 与 Python 共用的 `cli`、`decrypt` 和 `migrate` 命令（列举、拉取、续传、发布、删除、F 副本离线恢复与状态迁移）。
 - [管理 HTTP API 参考](docs/management-api.zh-CN.md)：认证、REST 状态查询、配置、共享及传输自动化。
 - [Python API](python/docs/python-api.zh-CN.md)：在 Python 程序中使用 Rustle Sync。
+- [威胁模型](docs/threat-model.zh-CN.md)：资产、信任边界、已发布的保护措施与已知限制。
+- [安全策略](SECURITY.zh-CN.md)：受支持的版本，以及如何私下报告漏洞。
 
 ### 开发与贡献
 
