@@ -50,6 +50,14 @@ brew install --cask zhongkechen/tap/rustle-sync
 
 Need the **direct `.dmg` download**, **standalone Linux binary**, **PyPI**, **crates.io**, **macOS app details**, or **daemon deployment** instructions? See [Installation and deployment](docs/installation.md).
 
+### Create a simple share
+
+1. Open the Web UI and select **+ Add Share → Create Share**. Enter an **Absolute local directory path**. For a first test, use an empty directory, uncheck **Allow non-empty directory (force)**, and select **Create & Add**. On Docker, that path is inside the container.
+2. Open the share’s **Keys & Settings** and **Copy** the current key. Use **Read-only key (RO)** if the other device should only receive files.
+3. On the second device, select **+ Add Share → Join with key or link**, paste the key, and choose a different absolute directory. Keep **LAN discovery** enabled on a local network.
+
+The directory path is on the machine running the daemon. For share types, known hosts, and a two-node check, see [Create or join a share](docs/rustle-sync-usage.md#create-or-join-a-share).
+
 ## Why Rustle Sync
 
 Choose Rustle Sync when you want peer-to-peer folder sync that you can inspect, run without a vendor cloud account, and join with a share key.
