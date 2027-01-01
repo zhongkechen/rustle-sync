@@ -1140,7 +1140,14 @@ impl Session {
                     let public = self.folder.public();
                     let mut verified = Vec::with_capacity(items.len());
                     for entry in items {
-                        verified.push(self.verify_session_entry(public.as_ref(), entry)?);
+                        if let Some(advanced) = &self.folder.key.advanced {
+                            if !advanced.verify_allow_unauthorized(entry)? {
+                                continue;
+                            }
+                            verified.push(entry.clone());
+                        } else {
+                            verified.push(self.verify_session_entry(public.as_ref(), entry)?);
+                        }
                     }
                     #[cfg(test)]
                     {
@@ -1156,7 +1163,9 @@ impl Session {
                             message.number_or("more", 0)?
                         );
                     }
-                    self.offered.push(&verified, record_size)?;
+                    if !verified.is_empty() {
+                        self.offered.push(&verified, record_size)?;
+                    }
                     if message.number_or("more", 0)? == 0 {
                         // Native 3.1.3 can leave an outgoing merge channel open (holding
                         // FolderController busy) after sending its final `files` batch;
