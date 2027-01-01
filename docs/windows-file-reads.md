@@ -37,3 +37,32 @@ denied and the original and candidate files remain unchanged. After
 release, a fixture replacement works. This tests OS sharing behavior,
 not a product installation primitive. No Windows sync or resumability
 claim is made.
+
+### New-file installation foundation
+
+The separate bounded destination primitive accepts an already authenticated
+local-drive directory identity (volume serial and full native file ID) and
+up to 2 MiB of caller-verified complete file bytes. It pins the directory
+handle without delete sharing, resolves its local volume GUID path, and
+checks the identity before staging. The caller must establish trusted root
+and ancestor traversal, share permissions and signed version verification
+before using this building block. Only a conservative ASCII ordinary-name
+subset is supported by this first installation primitive.
+
+It creates a caller-selected, unique `rustle-stage-` name exclusively on
+that volume, writes and flushes the bytes, checks the bytes by reading the
+still-exclusive handle, and checks the directory identity again. Renaming the
+stage handle into the still-pinned directory by its absolute volume GUID path uses native no-replace semantics; an
+existing destination, including one created concurrently, is untouched. A
+staging-name collision is also untouched. Sharing or byte-lock violations
+produce a pending/retry result; there is no hidden retry. Failed installation
+attempts dispose only the staging handle, and cleanup errors are reported
+instead of unlinking an arbitrary path. Crash recovery of staging files is
+not implemented.
+
+The native storage probe exercises actual NTFS directory and file handles
+with both implementations, including competing edits, directory rename
+refusal, staging collisions, a wrong parent identity and explicit retry.
+This primitive does **not** enable native Windows sync or replacement of
+existing files, arbitrary multi-piece transfers, Unicode destination names,
+UNC, provider-managed paths, startup recovery or signed index updates.

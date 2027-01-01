@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Tests for fixture LAN port negotiation."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import errno
 import multiprocessing
@@ -14,7 +15,8 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from client_adapters import allocate_lan_port, reserve_port, fixture_port_range, port_lease_scope
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    from client_adapters import allocate_lan_port, reserve_port, fixture_port_range, port_lease_scope
 
 
 def endpoint(port=None):
@@ -89,6 +91,36 @@ class LanPortTests(TestCase):
         finally:
             fixture_port_range.cache_clear()
 
+    def test_windows_dynamic_range_excludes_all_four_protocol_ranges(self):
+        fixture_port_range.cache_clear()
+        try:
+            outputs = ["Start Port : 49152\nNumber of Ports : 16384\n",
+                       "开始端口：20000\n端口数：5000\n",
+                       "Start Port : 30000\nNumber of Ports : 10000\n",
+                       "Start Port : 45000\nNumber of Ports : 1000\n"]
+            with patch("client_adapters.sys.platform", "win32"), patch(
+                "client_adapters.subprocess.check_output", side_effect=outputs
+            ) as query:
+                ports = fixture_port_range()
+            self.assertEqual(query.call_count, 4)
+            self.assertTrue(ports)
+            for blocked in (range(49152, 65536), range(20000, 25000),
+                            range(30000, 40000), range(45000, 46000)):
+                self.assertFalse(set(ports) & set(blocked))
+        finally:
+            fixture_port_range.cache_clear()
+
+    def test_windows_invalid_dynamic_range_fails_closed(self):
+        fixture_port_range.cache_clear()
+        try:
+            with patch("client_adapters.sys.platform", "win32"), patch(
+                "client_adapters.subprocess.check_output", return_value="not a range"
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Cannot read Windows"):
+                    fixture_port_range()
+        finally:
+            fixture_port_range.cache_clear()
+
     def test_probe_holds_both_real_sockets_until_released(self):
         with ExitStack() as stack:
             port = reserve_port(stack, "127.0.0.1", socket.AF_INET, socket.SOCK_STREAM)
@@ -96,7 +128,10 @@ class LanPortTests(TestCase):
                 with socket.socket(socket.AF_INET, kind) as probe:
                     with self.assertRaises(OSError) as cm:
                         probe.bind(("127.0.0.1", port))
-                    self.assertEqual(cm.exception.errno, errno.EADDRINUSE)
+                    if sys.platform == "win32":
+                        self.assertIn(cm.exception.winerror, (10013, 10048))
+                    else:
+                        self.assertEqual(cm.exception.errno, errno.EADDRINUSE)
         for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
             with socket.socket(socket.AF_INET, kind) as probe:
                 probe.bind(("127.0.0.1", port))
@@ -122,7 +157,7 @@ with port_lease_scope(), patch("client_adapters.random.sample",
         print(reserve_port(probes, "127.0.0.1", socket.AF_INET, socket.SOCK_STREAM))
 """
         with TemporaryDirectory() as other_tmp:
-            env = {**os.environ, "TMPDIR": other_tmp,
+            env = {**os.environ, "TMPDIR": other_tmp, "TEMP": other_tmp, "TMP": other_tmp,
                    "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
 
             def independent_allocation():
@@ -155,6 +190,35 @@ with port_lease_scope(), patch("client_adapters.random.sample",
             with port_lease_scope(), ExitStack() as probes:
                 self.assertEqual(reserve_port(probes, "127.0.0.1", socket.AF_INET,
                                               socket.SOCK_STREAM), port)
+
+    if sys.platform == "win32":
+        def test_native_windows_lease_released_after_forced_process_exit(self):
+            with ExitStack() as probes:
+                port = reserve_port(probes, "127.0.0.1", socket.AF_INET, socket.SOCK_STREAM)
+            script = """
+import sys, time
+from contextlib import ExitStack
+from windows_port_lease import acquire_port_lease
+with ExitStack() as lease:
+    assert acquire_port_lease(lease, int(sys.argv[1]))
+    print("held", flush=True)
+    time.sleep(30)
+"""
+            env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+            with subprocess.Popen([sys.executable, "-c", script, str(port)], stdout=subprocess.PIPE,
+                                  text=True, env=env) as child, ThreadPoolExecutor(max_workers=1) as pool:
+                try:
+                    self.assertEqual(pool.submit(child.stdout.readline).result(timeout=5).strip(), "held")
+                    from windows_port_lease import acquire_port_lease
+                    with ExitStack() as blocked:
+                        self.assertFalse(acquire_port_lease(blocked, port))
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait(timeout=5)
+            with ExitStack() as lease, ExitStack() as second:
+                self.assertTrue(acquire_port_lease(lease, port))
+                self.assertFalse(acquire_port_lease(second, port))  # no recursion in one thread
 
     @patch("client_adapters.socket.socket")
     def test_fixed_ipv4(self, sock):

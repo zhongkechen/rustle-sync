@@ -92,7 +92,7 @@ Use actual reachable endpoints on your network instead of reserved examples.
 | `max_parallel_peers` | `u64` | 10 | 1–16 outgoing peers per share; not a cap on the roster or all inbound sessions. --max-parallel-peers overrides. |
 | `sync_max_time_diff` | `u64` | 0 | Maximum tolerated peer clock skew in seconds; 0 disables the check. |
 | `folder_rescan_interval` | `number` | 600 | Periodic scan interval in seconds (0.1–86400); --interval overrides. Notifications can trigger earlier scans. |
-| `enable_file_system_notifications` | `bool` | true | Use filesystem notifications when available; periodic scans remain the fallback. |
+| `enable_file_system_notifications` | `bool` | true | Use filesystem notifications when available; periodic scans remain the fallback. Windows has a native recursive notification adapter that requests scans only; the Windows daemon is not enabled yet. |
 | `ignore_symlinks` | `bool` | false | Ignore symlink entries instead of synchronizing the supported symlink representation. |
 | `sync_extended_attributes` | `bool` | true | Opt-in/out of extended attribute processing; names must be eligible under the share's StreamsList. The commented sample false is an override, not the default. |
 | `posix_fs_acl_mode` | `u8` | 0 | 0: permissions only; 1: numeric UID/GID; 2: resolve names. See the owner/group security cautions in the daemon guide. |

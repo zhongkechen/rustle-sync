@@ -19,7 +19,10 @@ class DirectCliTests(DaemonTestCase):
     def test_direct_cli_lists_through_internal_docker_bridge(self):
         server = self.start_node("bridge-peer", command=self.peer_cli_command)
         created = server.add("ab")
-        (server.share / "bridge.txt").write_bytes(b"data across a process bridge")
+        # This command shim is not evidence of a real Docker network.
+        # Transfer enough binary data to exceed anonymous pipe buffers.
+        payload = shake_256(b"bridge binary fixture").digest(1024 * 1024 + 19)
+        (server.share / "bridge.bin").write_bytes(payload)
         key = self.root / "key"
         key.write_text(created["read_key"], encoding="ascii")
         key.chmod(0o600)
@@ -49,26 +52,32 @@ with socket.create_connection((args[-2], int(args[-1])), timeout=5) as peer:
             data = peer.recv(65536)
             if not data:
                 break
-            os.write(1, data)
+            pending = memoryview(data)
+            while pending:
+                pending = pending[os.write(1, pending):]
 """, encoding="utf-8")
         docker.chmod(0o700)
         env = {**os.environ, "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}"}
         prefix = cli_invocation(self.command, "cli", "--peer", f"127.0.0.1:{server.peer_port}", "--key-file", str(key))
 
-        def run(network):
-            return subprocess.run([*prefix, "--docker-network", network, "list"],
-                                  cwd=self.root, env=env, capture_output=True, text=True, timeout=20)
+        def run(network, *args):
+            return subprocess.run([*prefix, "--docker-network", network, *args],
+                                  cwd=self.root, env=env, capture_output=True, text=True, timeout=35)
 
         def listed():
-            accepted = run("private-test")
-            return "bridge.txt" in cli_output(
+            accepted = run("private-test", "list")
+            return "bridge.bin" in cli_output(
                 accepted, protected_keys=(created["key"], created["read_key"]), polling=True
             )
 
         # Allow the peer's initial scan to finish, but observe readiness
         # through the target CLI rather than the peer's own file index.
         wait_for_cli_list("file listed by the target over the internal bridge", 10, listed)
-        rejected = run("public-test")
+        destination = self.root / "bridge-download"
+        downloaded = run("private-test", "pull", str(destination))
+        cli_output(downloaded, protected_keys=(created["key"], created["read_key"]))
+        self.assertEqual((destination / "bridge.bin").read_bytes(), payload)
+        rejected = run("public-test", "list")
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("internal", rejected.stderr)
 

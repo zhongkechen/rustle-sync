@@ -21,6 +21,14 @@ from .state_contract import (
     read_folder_selection, read_record, valid_folder_id, write_folder_selection, write_record,
 )
 
+_POSIX_STORE_AVAILABLE = os.name == "posix"
+
+
+def _require_posix_store():
+    if not _POSIX_STORE_AVAILABLE:
+        raise NotImplementedError("Native on-disk sync state is not supported on this platform")
+
+
 _FOLDER_ARRAYS = ("hosts", "selected", "excluded")
 
 
@@ -112,6 +120,7 @@ class StageProgress:
 
 class StandaloneStageProgress(StageProgress):
     def __init__(self, path):
+        _require_posix_store()
         path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         os.close(fd)
@@ -133,6 +142,7 @@ class StandaloneStageProgress(StageProgress):
 
 class Store(StageProgress):
     def __init__(self, directory, *, initial_peer=None):
+        _require_posix_store()
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._lock = RLock()

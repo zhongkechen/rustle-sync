@@ -15,7 +15,7 @@ from socketserver import BaseRequestHandler, ThreadingTCPServer
 from stat import S_ISREG
 import subprocess
 from client_adapters import cli_invocation, mark_case_failed
-from threading import Event, Thread
+from threading import Lock, Thread
 import time
 from typing import Callable
 
@@ -23,10 +23,99 @@ from client_adapters import LOOPBACK
 from disk_contract import data, decode, encode, stopped_data
 from fixtures import DaemonTestCase
 from profiles import requires_version
-from sync_scenarios import progress, wait_for, write
+from sync_scenarios import observe_for, progress, wait_for, write
+
+
+class DownstreamGate:
+    """A TCP-only flow barrier; no wire parsing or synthetic transfer data.
+
+    The cumulative budget is enforced across reconnects. Upstream remains
+    readable even when downstream is held, so a session closing before the
+    checkpoint cannot be counted as overlapping with a later session.
+    """
+
+    def __init__(self, backup_port):
+        self.lock = Lock()
+        self.limit = None
+        self.total = 0
+        self.sessions = {}
+        self.closed_while_held = False
+        gate = self
+
+        class Forwarder(BaseRequestHandler):
+            def handle(self):
+                self.request.settimeout(3)
+                session = object()
+                try:
+                    with socket.create_connection((LOOPBACK, backup_port), timeout=3) as backup:
+                        with gate.lock:
+                            gate.sessions[session] = 0
+                        while True:
+                            with gate.lock:
+                                held = gate.limit is not None and gate.total >= gate.limit
+                            inputs = [self.request] if held else [self.request, backup]
+                            ready, _, _ = select(inputs, [], [], 0.1)
+                            if self.request in ready:
+                                chunk = self.request.recv(64 * 1024)
+                                if not chunk:
+                                    return
+                                backup.sendall(chunk)
+                            if backup in ready:
+                                # Bound delivery (not merely the read from
+                                # the host) across all live connections.
+                                with gate.lock:
+                                    budget = 64 * 1024
+                                    if gate.limit is not None:
+                                        budget = min(budget, gate.limit - gate.total)
+                                    if not budget:
+                                        continue
+                                    chunk = backup.recv(budget)
+                                    if not chunk:
+                                        return
+                                    self.request.sendall(chunk)
+                                    gate.total += len(chunk)
+                                    gate.sessions[session] += len(chunk)
+                except OSError:
+                    # Endpoint termination is normal outside a held checkpoint.
+                    pass
+                finally:
+                    with gate.lock:
+                        if (gate.limit is not None and gate.total >= gate.limit
+                                and gate.sessions.get(session, 0)):
+                            gate.closed_while_held = True
+                        gate.sessions.pop(session, None)
+
+        self.server = ThreadingTCPServer((LOOPBACK, 0), Forwarder)
+        self.server.daemon_threads = True
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def port(self):
+        return self.server.server_address[1]
+
+    def arm(self, budget):
+        with self.lock:
+            self.closed_while_held = False
+            self.limit = self.total + budget
+
+    def release(self):
+        with self.lock:
+            self.limit = None
+
+    def snapshot(self):
+        with self.lock:
+            return self.total, self.limit, list(self.sessions.values()), self.closed_while_held
+
+    def close(self):
+        self.release()
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
 
 
 def count_downstream_from(backup_port, *, release=None):
+    """Forward and count bytes; optionally hold both directions before authentication."""
     chunks = []
 
     class Forwarder(BaseRequestHandler):
@@ -67,16 +156,9 @@ class ReplacementSafetyTests(DaemonTestCase):
         fid = receiver.add("ab", owner["key"] if writable else owner["read_key"])["id"]
         route = f"folders/{fid}"
         receiver.http("PATCH", route + "/prefs", {"deletetotrash": True})
-        release = Event()
-        release.set()
-        proxy, chunks = count_downstream_from(sender.peer_port, release=release)
-        thread = Thread(target=proxy.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(proxy.server_close)
-        self.addCleanup(thread.join)
-        self.addCleanup(proxy.shutdown)
-        self.addCleanup(release.set)
-        receiver.http("POST", route + "/knownhosts", {"host": LOOPBACK, "port": proxy.server_address[1]})
+        gate = DownstreamGate(sender.peer_port)
+        self.addCleanup(gate.close)
+        receiver.http("POST", route + "/knownhosts", {"host": LOOPBACK, "port": gate.port})
         destination = receiver.share / self.name
         write(sender, self.name, self.old)
 
@@ -88,7 +170,8 @@ class ReplacementSafetyTests(DaemonTestCase):
 
         wait_for("complete original version installed", 25, committed_old)
         self.assertEqual(receiver.http("GET", route + "/archive")["versions"], [])
-        receiver.http("PATCH", "client/settings", {"dlrate": 512})
+        # Bound actual traffic even if the daemon ignores its download limit.
+        gate.arm(len(self.replacement) // 2)
         write(sender, self.name, self.replacement)
         checkpoint = None
 
@@ -96,11 +179,14 @@ class ReplacementSafetyTests(DaemonTestCase):
             nonlocal checkpoint
             self.assertTrue(destination.read_bytes() == self.old, "partial replacement changed the live path")
             checkpoint = self.replacement_checkpoint(receiver, fid)
-            return checkpoint is not None and checkpoint[1] >= len(self.replacement) // 4
+            sent, limit, sessions, disconnected = gate.snapshot()
+            self.assertFalse(disconnected, "replacement session ended before the barrier")
+            return (sent == limit and bool(sessions) and checkpoint is not None
+                    and checkpoint[1] >= len(self.replacement) // 4)
 
         wait_for("verified replacement pieces while the original remains intact", 20, partial)
-        self.assertLess(checkpoint[1], len(self.replacement))
-        return sender, receiver, fid, destination, release, chunks, checkpoint
+        self.assertLessEqual(checkpoint[1], len(self.replacement) // 2)
+        return sender, receiver, fid, destination, gate, checkpoint
 
     def replacement_checkpoint(self, receiver, fid, *, stopped=False):
         query = stopped_data if stopped else data
@@ -119,7 +205,7 @@ class ReplacementSafetyTests(DaemonTestCase):
                        and count == min(length, len(self.replacement) - i * length))
         return entry, complete
 
-    def check_replacement(self, receiver, fid, destination):
+    def check_replacement(self, receiver, fid, destination, signature):
         route = f"folders/{fid}"
 
         def complete():
@@ -128,6 +214,7 @@ class ReplacementSafetyTests(DaemonTestCase):
             rows = data(receiver, "SELECT entry FROM files WHERE folder=? AND path=?", (fid, self.name.encode()))
             if not rows or decode(rows[0][0])[b"main"][b"size"] != len(self.replacement):
                 return False
+            self.assertEqual(decode(rows[0][0])[b"sig"], signature)
             versions = [v for v in receiver.http("GET", route + "/archive")["versions"] if v["path"] == self.name]
             return len(versions) == 1 and Path(versions[0]["archive_path"]).read_bytes() == self.old
 
@@ -135,13 +222,13 @@ class ReplacementSafetyTests(DaemonTestCase):
 
     @requires_version("v2", feature="recovery")
     def test_replacement_preserves_original_until_full_install(self):
-        sender, receiver, fid, destination, release, chunks, checkpoint = self.prepare_replacement()
-        receiver.http("PATCH", "client/settings", {"dlrate": 0})
-        self.check_replacement(receiver, fid, destination)
+        sender, receiver, fid, destination, gate, checkpoint = self.prepare_replacement()
+        gate.release()
+        self.check_replacement(receiver, fid, destination, checkpoint[0][b"sig"])
 
     @requires_version("v2", feature="recovery")
     def test_interrupted_replacement_preserves_original_and_archives_after_resume(self):
-        sender, receiver, fid, destination, release, chunks, checkpoint = self.prepare_replacement()
+        sender, receiver, fid, destination, gate, checkpoint = self.prepare_replacement()
         # Abruptly stop only the receiving process with a verified partial replacement.
         receiver.process.kill()
         receiver.process.wait(timeout=8)
@@ -154,28 +241,31 @@ class ReplacementSafetyTests(DaemonTestCase):
         self.assertGreaterEqual(retained[1], checkpoint[1])
         self.assertLess(retained[1], len(self.replacement))
         receiver.start(10)
-        self.assertTrue(destination.read_bytes() == self.old, "original bytes changed")
-        self.assertEqual(self.replacement_checkpoint(receiver, fid)[1], retained[1])
-        self.assertEqual(receiver.http("GET", f"folders/{fid}/archive")["versions"], [])
-        before = sum(chunks)
-        receiver.http("PATCH", "client/settings", {"dlrate": 0})
+
+        def still_original():
+            self.assertTrue(destination.read_bytes() == self.old, "original bytes changed")
+            self.assertEqual(self.replacement_checkpoint(receiver, fid)[1], retained[1])
+            self.assertEqual(receiver.http("GET", f"folders/{fid}/archive")["versions"], [])
+        receiver.http("POST", f"folders/{fid}/rescan")
+        observe_for("retained original while source remains offline", 0.5, still_original)
+        before = gate.snapshot()[0]
+        gate.release()
         sender.start(10)
-        self.check_replacement(receiver, fid, destination)
+        self.check_replacement(receiver, fid, destination, checkpoint[0][b"sig"])
         # The restarted target must use the previously verified pieces.
-        transferred = sum(chunks) - before
+        transferred = gate.snapshot()[0] - before
         self.assertGreater(transferred, 0)
         self.assertLessEqual(transferred, len(self.replacement) - retained[1] + 512 * 1024)
         sender.stop()
         receiver.stop()
         self.assertEqual(stopped_data(receiver, "SELECT path FROM partial_files WHERE folder=?", (fid,)), [])
         receiver.start(10)
-        self.check_replacement(receiver, fid, destination)
+        self.check_replacement(receiver, fid, destination, checkpoint[0][b"sig"])
 
     @requires_version("v2", feature="recovery")
     def test_concurrent_local_edit_survives_held_replacement(self):
-        sender, receiver, fid, destination, release, chunks, checkpoint = self.prepare_replacement(writable=True)
-        # Stop forwarding without cancelling the active socket or changing folder preferences.
-        release.clear()
+        sender, receiver, fid, destination, gate, checkpoint = self.prepare_replacement(writable=True)
+        # The same TCP connection is still open while its downstream is held.
         self.assertTrue(destination.read_bytes() == self.old, "original bytes changed")
         remote_time = checkpoint[0][b"main"][b"time"]
         wait_for("clock past incoming signed version", 5, lambda: int(time.time()) > remote_time)
@@ -190,8 +280,11 @@ class ReplacementSafetyTests(DaemonTestCase):
 
         self.assertTrue(destination.read_bytes() == self.edited, "local edit changed before release")
         self.assertLess(self.replacement_checkpoint(receiver, fid)[1], len(self.replacement))
-        release.set()
-        receiver.http("PATCH", "client/settings", {"dlrate": 0})
+        sent, limit, sessions, disconnected = gate.snapshot()
+        self.assertEqual(sent, limit)
+        self.assertTrue(sessions)
+        self.assertFalse(disconnected)
+        gate.release()
         receiver.http("POST", route + "/rescan")
         wait_for("newer local version signed after release", 10, local_version)
         peer_path = sender.share / self.name
@@ -210,14 +303,17 @@ class ReplacementSafetyTests(DaemonTestCase):
         receiver.start(10)
         self.assertTrue(local_version())
         self.assertEqual(receiver.http("GET", route + "/archive")["versions"], [])
+        # A superseded cache must never become the visible active version.
+        # The implementations differ in eager reaping of unused cache rows.
+        rows = receiver.http("GET", route + "/files")["files"]
+        self.assertEqual([row["progress"] for row in rows if row["path"] == self.name], [100])
 
 
 class PartialSourcesTests(DaemonTestCase):
     port_pairs = 4
 
-    @requires_version("v2", feature="recovery")
-    def test_complementary_partial_sources_survive_restart_and_fill_only_missing_pieces(self):
-        publisher = self.start_node("original", command=self.peer_command)
+    def prepare_sources(self, publisher_command, *, seed_legacy_control=False):
+        publisher = self.start_node("original", command=publisher_command)
         # These disposable fixtures use the target implementation because we seed their caches.
         sources = [self.start_node(name, download_limit=256)
                    for name in ("even", "odd")]
@@ -272,18 +368,27 @@ class PartialSourcesTests(DaemonTestCase):
                 db.executemany("INSERT INTO partial_stage_progress VALUES (?, ?, ?, ?, ?)",
                                [(fid, name.encode(), signature, i, len(pieces[i]))
                                 for i in range(parity, len(pieces), 2)])
-        # Old storage-local and share-local layouts are not fallback inputs.
-        # If either legacy path were read, the even source could complete.
-        for legacy in (even.state / "pieces" / ids[0] / signature.hex(),
-                       even.share / ".sync" / "Parts" / signature.hex()):
-            legacy.mkdir(parents=True)
-            for i in range(1, len(pieces), 2):
-                (legacy / str(i)).write_bytes(pieces[i])
+        if seed_legacy_control:
+            # Old storage-local and share-local layouts are not fallback inputs.
+            # Only the sequential regression seeds obsolete paths as a
+            # negative control; the concurrent sources are strictly disjoint.
+            for legacy in (even.state / "pieces" / ids[0] / signature.hex(),
+                           even.share / ".sync" / "Parts" / signature.hex()):
+                legacy.mkdir(parents=True)
+                for i in range(1, len(pieces), 2):
+                    (legacy / str(i)).write_bytes(pieces[i])
+        return sources, ids, share["read_key"], name, payload, pieces, length, signature, cache, percentage
+
+    @requires_version("v2", feature="recovery")
+    def test_complementary_partial_sources_survive_restart_and_fill_only_missing_pieces(self):
+        sources, ids, read_key, name, payload, pieces, length, signature, cache, percentage = self.prepare_sources(
+            self.peer_command, seed_legacy_control=True)
+        even, odd = sources
         even.start(10)
         self.assertEqual(percentage(even, ids[0]), 50)
         self.assertFalse((even.share / name).exists())
         receiver = self.start_node("receiver")
-        fid = receiver.add("ab", share["read_key"])["id"]
+        fid = receiver.add("ab", read_key)["id"]
         destination = receiver.share / name
         receiver.connect(fid, even)
         wait_for("all even pieces", 20, lambda: percentage(receiver, fid) == 50)
@@ -291,7 +396,7 @@ class PartialSourcesTests(DaemonTestCase):
         even.stop()
         receiver.stop()
         saved, _, saved_signature = cache(receiver, fid)
-        self.assertEqual(saved.name, first.name)
+        self.assertEqual(saved.name, sha1(b"nested\0sparse.bin\0").hexdigest().upper() + ".!sync")
         self.assertEqual(saved_signature, signature)
         self.assertFalse((receiver.share / ".sync" / "Parts").exists())
         with saved.open("rb") as staged:
@@ -319,6 +424,77 @@ class PartialSourcesTests(DaemonTestCase):
         self.assertFalse(saved.exists())
         self.assertEqual(stopped_data(receiver, "SELECT piece FROM partial_stage_progress WHERE folder=?", (fid,)), [])
         self.assertEqual(completed[b"have"], len(pieces))
+        receiver.start(10)
+        self.assertEqual(percentage(receiver, fid), 100)
+        self.assertEqual(sha256(destination.read_bytes()).digest(), sha256(payload).digest())
+
+    @requires_version("v2", feature="recovery", peer_fixture="target-backed complementary partial source caches")
+    def test_simultaneous_complementary_partial_sources(self):
+        # All disposable nodes are target-backed; only the target's receiver
+        # behavior is under test. This is not a mixed-peer transfer.
+        sources, ids, read_key, name, payload, pieces, length, signature, cache, percentage = self.prepare_sources(
+            self.command)
+        gates = []
+        for parity, (source, fid) in enumerate(zip(sources, ids)):
+            rows = stopped_data(source, "SELECT piece,length FROM partial_stage_progress "
+                                "WHERE folder=? AND path=? AND signature=?", (fid, name.encode(), signature))
+            self.assertEqual(set(rows), {(i, len(pieces[i])) for i in range(parity, len(pieces), 2)})
+            source.start(10)
+            self.assertEqual(percentage(source, fid), 50)
+            self.assertFalse((source.share / name).exists())
+            gate = DownstreamGate(source.peer_port)
+            self.addCleanup(gate.close)
+            gate.arm(len(payload) // 4)
+            gates.append(gate)
+
+        receiver = self.start_node("receiver", max_parallel_peers=2)
+        fid = receiver.add("ab", read_key)["id"]
+        destination = receiver.share / name
+        route = f"folders/{fid}/knownhosts"
+        receiver.http("PUT", route, {"hosts": [f"{LOOPBACK}:{gate.port}" for gate in gates]})
+
+        def verified_indices():
+            rows = data(receiver, "SELECT piece,length FROM partial_stage_progress "
+                        "WHERE folder=? AND path=? AND signature=?", (fid, name.encode(), signature))
+            return {i for i, count in rows if 0 <= i < len(pieces) and count == len(pieces[i])}
+
+        def overlap():
+            self.assertFalse(destination.exists(), "installed while both sources were bounded")
+            for gate in gates:
+                sent, limit, sessions, disconnected = gate.snapshot()
+                self.assertFalse(disconnected, "source disconnected before the overlap barrier")
+                if sent != limit or not sessions or not any(n >= length for n in sessions):
+                    return False
+            indices = verified_indices()
+            return bool(indices & set(range(0, len(pieces), 2))) and bool(indices & set(range(1, len(pieces), 2)))
+
+        # Both streams must contribute verified pieces while neither can send
+        # its entire half, and both must still be live. The barrier deadline is
+        # shorter than the protocol's 15-second IO timeout; a serial transfer
+        # cannot fill the first budget then advance to the second source.
+        wait_for("overlapping verified contributions from both bounded sources", 10, overlap)
+        indices = verified_indices()
+        progress(f"Concurrent recovery: {len(indices)} verified pieces across both source parities; "
+                 f"downstream bytes={[gate.snapshot()[0] for gate in gates]}")
+        self.assertLess(len(indices), len(pieces))
+        self.assertTrue(overlap(), "lost overlap before releasing the held sources")
+        for gate in gates:
+            gate.release()
+        wait_for("complete file from simultaneous complementary sources", 20,
+                 lambda: destination.is_file() and percentage(receiver, fid) == 100)
+        self.assertEqual(sha256(destination.read_bytes()).digest(), sha256(payload).digest())
+        for source, gate in zip(sources, gates):
+            self.assertGreater(gate.snapshot()[0], len(payload) // 4)
+            self.assertFalse((source.share / name).exists())
+            source.stop()
+        receiver.stop()
+        self.assertEqual(stopped_data(receiver, "SELECT path FROM partial_files WHERE folder=?", (fid,)), [])
+        self.assertEqual(stopped_data(receiver, "SELECT piece FROM partial_stage_progress WHERE folder=?", (fid,)), [])
+        [(entry,)] = stopped_data(receiver, "SELECT entry FROM files WHERE folder=? AND path=?", (fid, name.encode()))
+        self.assertEqual(decode(entry)[b"sig"], signature)
+        self.assertEqual(decode(entry)[b"have"], len(pieces))
+        stage = receiver.share / ".sync" / (sha1(b"nested\0sparse.bin\0").hexdigest().upper() + ".!sync")
+        self.assertFalse(stage.exists())
         receiver.start(10)
         self.assertEqual(percentage(receiver, fid), 100)
         self.assertEqual(sha256(destination.read_bytes()).digest(), sha256(payload).digest())

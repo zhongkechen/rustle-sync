@@ -77,14 +77,18 @@ def select_cases(profile):
     tiers = PROFILES[:PROFILES.index(profile) + 1]
     return tuple(case for case in CATALOG if case.tier in tiers)
 
-def requires_version(tier, *, feature=None, peer_fixture=None):
+def requires_version(tier, *, feature=None, peer_fixture=None, platforms=()):
     if tier not in PROFILES:
         raise ValueError(f"Unknown E2E tier: {tier}")
 
     if feature is not None and feature not in FEATURES:
         raise ValueError(f"Unknown E2E feature: {feature}")
 
+    if any(platform not in ("linux", "darwin", "win32") for platform in platforms):
+        raise ValueError("Unknown E2E host platform")
+
     def tag(case):
+        case.platforms = tuple(platforms)
         case.minimum_version = tier
         case.feature = feature
         case.peer_fixture = peer_fixture

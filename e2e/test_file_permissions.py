@@ -2,11 +2,9 @@
 
 """Received permissions must keep managed files readable on Linux."""
 
-import grp
 import json
 import os
 from pathlib import Path
-import pwd
 from stat import S_IMODE
 import subprocess
 import sys
@@ -14,7 +12,19 @@ import sys
 from disk_contract import data, decode
 from fixtures import DaemonTestCase
 from profiles import requires_version
-from sync_scenarios import wait_for
+from reporting import UNREADABLE_SOURCE_PRECONDITION
+from sync_scenarios import observe_for, wait_for
+from wait_policy import quiet_window, wait_limit
+
+
+def source_is_unreadable(path):
+    """Actually attempt a read with the credentials inherited by the target."""
+    try:
+        with path.open("rb") as source:
+            source.read(1)
+    except PermissionError:
+        return True
+    return False
 
 
 _MODE_PROBE = """
@@ -118,6 +128,11 @@ class FilePermissionTests(DaemonTestCase):
                 self.check_signed_versions(mode)
 
     def check_signed_versions(self, mode):
+        # Keep the full POSIX assertion and report an unavailable
+        # prerequisite when the Windows replacement test is not yet ported.
+        import grp
+        import pwd
+
         writer = self.start_node(f"acl-writer-{mode}", posix_fs_acl_mode=mode)
         reader = self.start_node(f"acl-reader-{mode}", command=self.peer_command, posix_fs_acl_mode=mode)
         share = writer.add("ab")
@@ -239,12 +254,19 @@ class FilePermissionTests(DaemonTestCase):
                 self.check_unreadable_source(share_format)
 
     def check_unreadable_source(self, share_format):
-        owner = self.start_node(f"unreadable-source-{share_format}")
-        receiver = self.start_node(f"unreadable-sink-{share_format}", command=self.peer_cli_command)
+        owner = self.make_node(f"unreadable-source-{share_format}")
         private = owner.share / "not-readable"
-        private.write_bytes(b"local data must remain untouched")
+        payload = b"local data must remain untouched"
+        private.write_bytes(payload)
         private.chmod(0)
         self.addCleanup(private.chmod, 0o600)
+        self.assertEqual(S_IMODE(private.stat().st_mode), 0)
+        # Popen inherits the runner's credentials. A privileged runner can
+        # still read mode-000 data; such a case cannot establish this contract.
+        if not source_is_unreadable(private):
+            self.skipTest(UNREADABLE_SOURCE_PRECONDITION)
+        owner.start(wait_limit(10))
+        receiver = self.start_node(f"unreadable-sink-{share_format}", command=self.peer_cli_command)
         created = owner.add(share_format)
         joined = receiver.add(share_format, created["key"])
         receiver.connect(joined["id"], owner)
@@ -253,10 +275,27 @@ class FilePermissionTests(DaemonTestCase):
         remote_marker = receiver.share / marker.name
         wait_for("target to publish other files", 15,
                  lambda: remote_marker.is_file() and remote_marker.read_bytes() == b"scan completed")
-        self.assertEqual(S_IMODE(private.stat().st_mode), 0)
-        if not os.access(private, os.R_OK):
-            self.assertFalse((receiver.share / private.name).exists())
-            files = owner.http("GET", f"folders/{created['id']}/files")["files"]
+        route = f"folders/{created['id']}"
+        remote_private = receiver.share / private.name
+
+        def absent():
+            owner.alive()
+            receiver.alive()
+            self.assertEqual(S_IMODE(private.stat().st_mode), 0)
+            self.assertTrue(source_is_unreadable(private))
+            self.assertFalse(remote_private.exists())
+            files = owner.http("GET", f"{route}/files")["files"]
             self.assertFalse(any(item["path"] == private.name for item in files))
+
+        observe_for("unreadable source stays absent despite active scanning",
+                    quiet_window(3), absent)
+        private.chmod(0o600)
+        self.assertEqual(private.read_bytes(), payload)
+        owner.http("POST", f"{route}/rescan")
+        wait_for("restored readable source to publish", 15,
+                 lambda: remote_private.is_file() and remote_private.read_bytes() == payload)
+        files = owner.http("GET", f"{route}/files")["files"]
+        self.assertTrue(any(item["path"] == private.name and item["size"] == len(payload)
+                            for item in files))
         owner.stop()
         receiver.stop()

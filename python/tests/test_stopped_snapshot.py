@@ -67,6 +67,59 @@ class StoppedSnapshotTests(unittest.TestCase):
                     snapshot._read_database(path)
                 sidecar.rmdir()
 
+    # Native Windows CI discovers this method; Unix CI has no skipped tests.
+    if os.name == "nt":
+        def test_native_windows_preflight_aliases_maps_and_companion(self):
+            with self.temporary_directory() as directory:
+                base = Path(directory)
+                source, mapped = base / "source # % 雪", base / "mapped"
+                source.mkdir()
+                mapped.mkdir()
+                main = source / "share # %.db"
+                companion = main.with_suffix(".files.db")
+                for path in (main, companion):
+                    with closing(sqlite3.connect(path)) as db:
+                        db.execute("CREATE TABLE sample(n)")
+                        db.execute("INSERT INTO sample VALUES (7)")
+                        db.commit()
+                original = (main.read_bytes(), companion.read_bytes())
+                output = base / "output"
+                valid = r"C:\old share=" + str(mapped)
+                plan = lambda out, databases, maps=(): snapshot.windows_preflight(out, (source,), databases, maps)
+                plan(output, (main, companion), (valid,))
+                for path in (main, companion):
+                    with closing(snapshot._read_database(path)) as db:
+                        self.assertEqual(db.execute("SELECT n FROM sample").fetchone(), (7,))
+                case_alias = base / "SOURCE # % 雪" / "new"
+                with self.assertRaisesRegex(ValueError, "overlap"):
+                    plan(case_alias, (main, companion))
+                with self.assertRaises(ValueError):
+                    plan(source / "new", (main,))
+                with self.assertRaisesRegex(ValueError, "[Dd]uplicate"):
+                    plan(output, (main,), (valid, "c:/OLD SHARE=" + str(source)))
+                with self.assertRaises((ValueError, OSError)):
+                    plan(output, (main,), (r"C:\new old=" + str(output),))
+                alias = source / "hardlink.db"
+                os.link(main, alias)
+                with self.assertRaisesRegex(ValueError, "alias"):
+                    plan(output, (main, alias))
+                alias.unlink()
+                pending = companion.with_name(companion.name + "-wal")
+                pending.write_bytes(b"pending")
+                with self.assertRaises(ValueError):
+                    plan(output, (main, companion))
+                self.assertEqual(pending.read_bytes(), b"pending")
+                self.assertEqual((main.read_bytes(), companion.read_bytes()), original)
+                self.assertFalse(output.exists())
+                self.assertFalse(case_alias.exists())
+                existing = base / "existing"
+                existing.mkdir()
+                (existing / "keep").write_bytes(b"keep destination")
+                with self.assertRaises(ValueError):
+                    plan(existing, (main, companion))
+                self.assertEqual((existing / "keep").read_bytes(), b"keep destination")
+                source.rename(base / "moved")
+
     def test_windows_unsupported_spelling(self):
         for path in (r"C:relative.db", r"\rooted.db", r"\\server\share\db",
                      r"\\?\C:\db", r"C:\a\..\b", r"C:\a\.\b",

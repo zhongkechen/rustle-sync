@@ -11,12 +11,12 @@ mod advanced;
 pub mod advanced_pq_history;
 #[cfg(unix)]
 pub mod advanced_pq_invitation;
-#[cfg(unix)]
+#[cfg_attr(windows, allow(dead_code))] // Shared wire codec; Windows runtime remains gated.
 mod bencode;
 mod bridge_stream;
 #[cfg(unix)]
 pub mod cli;
-#[cfg(unix)]
+#[cfg_attr(windows, allow(dead_code))] // Standard keys and manifests, not the daemon.
 mod crypto;
 #[cfg(unix)]
 pub mod daemon;
@@ -38,12 +38,18 @@ mod links;
 mod local_clock;
 #[cfg(unix)]
 mod management_http;
+mod os_random;
 #[cfg(unix)]
 mod peer;
-#[cfg(unix)]
+mod process_bridge;
+#[cfg_attr(windows, allow(dead_code))] // Windows daemon integration remains gated.
+mod process_metrics;
+#[cfg(any(unix, all(windows, test)))]
 mod rate;
 #[cfg(unix)]
 mod relay;
+#[cfg(any(unix, all(windows, test)))]
+mod schedule;
 mod socket_wait;
 mod storage_lock;
 mod tcp_listener;
@@ -51,19 +57,37 @@ mod tcp_listener;
 mod tracker;
 #[cfg(unix)]
 mod transfer;
-#[cfg(unix)]
+#[cfg_attr(windows, allow(dead_code))]
 mod udp_limits;
 mod udp_listener;
-#[cfg(unix)]
+#[cfg_attr(windows, allow(dead_code))] // Transport foundation; daemon remains gated.
 mod utp;
+#[cfg(windows)]
+mod windows_adapters;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod windows_browse;
 #[cfg(windows)]
 #[allow(dead_code)] // Foundation; integrate when the Windows filesystem port is ready.
 mod windows_file_io;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod windows_identity;
+#[cfg(windows)]
+#[allow(dead_code)] // Foundation; no native daemon installation yet.
+mod windows_install;
+mod windows_names;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "folder/windows_paths.rs"]
+mod windows_paths;
 #[cfg(unix)]
 mod wire;
 
-#[cfg(test)]
+#[cfg(windows)]
+#[allow(dead_code)] // Read-only name observation foundation.
+mod windows_name_observation;
+
+#[cfg(any(windows, test))]
+#[allow(dead_code)] // Foundation; not enabled by the daemon.
 mod windows_stream_policy;

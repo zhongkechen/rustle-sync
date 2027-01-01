@@ -17,6 +17,7 @@ const PORT: u16 = 3838;
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 192, 0, 0);
 const ANNOUNCE: Duration = Duration::from_secs(3);
 
+#[cfg(not(windows))]
 pub(crate) fn interfaces() -> BTreeSet<(String, IpAddr)> {
     let mut head = std::ptr::null_mut();
     // getifaddrs returns an owned, null-terminated linked list on success.
@@ -56,12 +57,22 @@ pub(crate) fn interfaces() -> BTreeSet<(String, IpAddr)> {
     addresses
 }
 
+#[cfg(windows)]
+pub(crate) fn interfaces() -> BTreeSet<(String, IpAddr)> {
+    crate::windows_adapters::native::addresses()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|address| (address.name, address.ip))
+        .collect()
+}
+
 fn open_dgram_socket(family: AddressFamily) -> Result<OwnedFd> {
     let fd = net::socket(family, SocketType::DGRAM, None)?;
     rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
     Ok(fd)
 }
 
+#[cfg(not(windows))]
 fn ipv6_interfaces(interface: Option<&str>) -> BTreeSet<(u32, bool)> {
     let wanted = interface.map(|value| value.trim().trim_matches(|c| c == '[' || c == ']'));
     let mut result = BTreeSet::new();
@@ -112,6 +123,32 @@ fn ipv6_interfaces(interface: Option<&str>) -> BTreeSet<(u32, bool)> {
     result
 }
 
+#[cfg(windows)]
+fn ipv6_interfaces(interface: Option<&str>) -> BTreeSet<(u32, bool)> {
+    use crate::windows_adapters::{native, select};
+    let addresses = native::addresses().unwrap_or_default();
+    if let Some(interface) = interface {
+        return select(&addresses, interface, true)
+            .into_iter()
+            .map(|a| (a.index, a.ip.is_loopback()))
+            .collect();
+    }
+    addresses
+        .into_iter()
+        .filter_map(|a| match a.ip {
+            IpAddr::V6(ip)
+                if !ip.is_unspecified()
+                    && !ip.is_loopback()
+                    && !ip.is_multicast()
+                    && !ip.is_unicast_link_local() =>
+            {
+                Some((a.index, false))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 pub(crate) struct Lan {
     rx: UdpSocket,
     tx: UdpSocket,
@@ -137,6 +174,7 @@ impl Lan {
         group: Option<Ipv4Addr>,
         interface: Option<&str>,
     ) -> Result<Self> {
+        #[cfg(not(windows))]
         let interface = match interface {
             Some("lo" | "lo0") => Ipv4Addr::LOCALHOST,
             Some(ip) => ip
@@ -155,6 +193,25 @@ impl Lan {
                 .context("bind_interface has no IPv4 address")?,
             None => Ipv4Addr::UNSPECIFIED,
         };
+        #[cfg(windows)]
+        let selected = interface
+            .map(|value| {
+                crate::windows_adapters::select(
+                    &crate::windows_adapters::native::addresses().unwrap_or_default(),
+                    value,
+                    false,
+                )
+                .context("bind_interface has no unique IPv4 address")
+            })
+            .transpose()?;
+        #[cfg(windows)]
+        let interface = selected
+            .as_ref()
+            .and_then(|a| match a.ip {
+                IpAddr::V4(ip) => Some(ip),
+                _ => None,
+            })
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
         let port = port.unwrap_or(PORT);
         let group = group.unwrap_or(GROUP);
         ensure!(
@@ -178,11 +235,17 @@ impl Lan {
         }
         if mode & 2 != 0 {
             tx.set_broadcast(true)?;
+            #[cfg(not(windows))]
             let broadcast = if interface.is_loopback() {
                 Ipv4Addr::new(127, 255, 255, 255)
             } else {
                 Ipv4Addr::BROADCAST
             };
+            #[cfg(windows)]
+            let broadcast = selected
+                .as_ref()
+                .and_then(|a| a.broadcast())
+                .unwrap_or(Ipv4Addr::BROADCAST);
             targets.push((SocketAddr::from((broadcast, port)), None));
         }
         Ok(Self { rx, tx, targets })

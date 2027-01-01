@@ -565,7 +565,12 @@ pub(super) fn route_snapshot() -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(super) fn default_gateway() -> Option<Ipv4Addr> {
     None
+}
+
+#[cfg(windows)]
+pub(super) fn default_gateway() -> Option<Ipv4Addr> {
+    crate::windows_adapters::native::default_gateway()
 }

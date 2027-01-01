@@ -5,12 +5,14 @@
 import ctypes
 import hashlib
 import platform
-import fcntl
 from dataclasses import dataclass
 import os
 import stat
 import struct
 import sys
+
+if sys.platform == "linux":
+    import fcntl
 
 ROOT_UNAVAILABLE = "Shared directory identity could not be verified; restore the original mount"
 _ATTR_CMN_RETURNED_ATTRS = 0x80000000
@@ -264,11 +266,19 @@ def _linux_volume_identity(directory):
     return None, None
 
 
-_DIR_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
-_ID_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_POSIX_ROOT_AVAILABLE = os.name == "posix"
+if _POSIX_ROOT_AVAILABLE:
+    _DIR_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
+    _ID_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+def _require_posix_root():
+    if not _POSIX_ROOT_AVAILABLE:
+        raise NotImplementedError("Native shared-directory identity observation is not supported on this platform")
 
 
 def _read_marker(directory):
+    _require_posix_root()
     try:
         meta = os.open(b".sync", _DIR_FLAGS, dir_fd=directory)
     except FileNotFoundError:
@@ -289,6 +299,7 @@ def _read_marker(directory):
 
 
 def ensure_root_marker(root, identity, share, folder_id):
+    _require_posix_root()
     # Internal service folders do not use numeric on-disk share IDs.
     if not is_numeric_folder_id(folder_id):
         return identity
@@ -363,6 +374,7 @@ def ensure_root_marker(root, identity, share, folder_id):
 
 
 def observe_directory(directory):
+    _require_posix_root()
     status = os.fstat(directory)
     if not stat.S_ISDIR(status.st_mode):
         raise OSError(ROOT_UNAVAILABLE)
@@ -375,6 +387,7 @@ def observe_directory(directory):
 
 
 def root_identity(root):
+    _require_posix_root()
     try:
         directory = os.open(root, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
