@@ -1,0 +1,31 @@
+# Sync daemon for homelab hosts. Copy this file into a deployment directory
+# rather than treating a source checkout as persistent state.
+#
+#   docs/docker-compose.md
+#
+# The image already runs as UID/GID 10001, stores state in /data, reads
+# /config/rustle-sync.json, and starts:
+#   serve --config /config/rustle-sync.json --storage /data
+#         --listen 0.0.0.0:36481 --http 0.0.0.0:8888
+# Management is published on host loopback only. Create the config file and
+# chown ./shares to 10001:10001 before the first start.
+
+name: rustle-sync
+
+services:
+  daemon:
+    image: ${RUSTLE_SYNC_IMAGE:-ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1}
+    container_name: rustle-sync
+    restart: unless-stopped
+    user: "10001:10001"
+    ports:
+      - "127.0.0.1:8888:8888"
+      - "36481:36481/tcp"
+      - "36481:36481/udp"
+    volumes:
+      - rustle-sync-data:/data
+      - ./rustle-config/rustle-sync.json:/config/rustle-sync.json:ro
+      - ./shares:/shares
+
+volumes:
+  rustle-sync-data:

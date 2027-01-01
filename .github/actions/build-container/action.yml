@@ -26,6 +26,7 @@ runs:
         test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
         test "$(docker image inspect --format '{{index .Config.Labels "io.github.zhongkechen.rustle-sync.implementation"}}' "$image")" = "$IMPLEMENTATION"
         bash packaging/containers/smoke.sh "$image" "$IMPLEMENTATION"
+        bash packaging/compose/smoke.sh "$image"
     - name: Export the tested image
       if: github.event_name != 'pull_request'
       shell: bash

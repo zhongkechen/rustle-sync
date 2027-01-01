@@ -1,0 +1,43 @@
+# Self-hosted Hub. Copy this file into a deployment directory.
+#
+#   docs/docker-compose.md
+#
+# Daemon shares leave Tracker and Relay off until you enable them.
+# `rustle-sync hub` starts Tracker TCP/UDP 3000 and Relay TCP 3001 unless
+# --no-tracker / --no-relay are set. This file starts with those listeners
+# off and publishes only the HTTP config and landing page on host loopback.
+# Set RUSTLE_HUB_PUBLIC_HOST to a name peers can resolve before enabling
+# Tracker or Relay; a wildcard bind is otherwise advertised as 127.0.0.1.
+
+name: rustle-sync-hub
+
+services:
+  hub:
+    image: ${RUSTLE_SYNC_IMAGE:-ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1}
+    container_name: rustle-sync-hub
+    restart: unless-stopped
+    user: "10001:10001"
+    command:
+      - hub
+      - --no-tracker
+      - --no-relay
+      - --conf
+      - 0.0.0.0:8080
+    ports:
+      - "127.0.0.1:8080:8080"
+    # Enable Tracker and Relay by replacing command and ports with:
+    # command:
+    #   - hub
+    #   - --tracker
+    #   - 0.0.0.0:3000
+    #   - --relay
+    #   - 0.0.0.0:3001
+    #   - --conf
+    #   - 0.0.0.0:8080
+    #   - --public-host
+    #   - ${RUSTLE_HUB_PUBLIC_HOST:-hub.example.com}
+    # ports:
+    #   - "3000:3000/tcp"
+    #   - "3000:3000/udp"
+    #   - "3001:3001/tcp"
+    #   - "127.0.0.1:8080:8080"

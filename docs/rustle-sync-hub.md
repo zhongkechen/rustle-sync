@@ -86,6 +86,6 @@ For JSON startup configuration, set `"link_url": "https://links.example.com/shar
 
 Link data belongs after `#` so it stays in the browser, not in HTTP requests. The landing page has no database, uploads, or third-party assets. Keep the complete URL private like a key. Neither client needs to fetch the landing page to join; file bytes still travel through the normal peer connection or relay. Configure discovery or supply a reachable peer address if the peers are not on the same LAN.
 
-See the [threat model](threat-model.md) for what a Hub operator can observe and for deployment limits.
+See the [threat model](threat-model.md) for what a Hub operator can observe and for deployment limits. For a Compose example that starts with Tracker and Relay disabled, see [Docker Compose](docker-compose.md#self-hosted-hub).
 
 [Back to the documentation index](../README.md#more-documentation)

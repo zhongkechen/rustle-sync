@@ -46,13 +46,17 @@ install -d -m 700 rustle-config &&
 
 打开 <http://127.0.0.1:8888/gui/>，使用用户名 `admin` 和 `rustle-config/rustle-sync.json` 中生成的密码登录。管理端口应保持绑定在宿主机回环地址，需要同步的目录可挂载到容器 UID 10001 可写的路径。
 
+### Docker Compose（Linux `amd64` / `arm64`）
+
+把 [`compose.yaml`](compose.yaml) 复制到部署目录，按 [Compose 指南](docs/docker-compose.zh-CN.md#快速开始) 创建配置文件和 `shares/` 目录，然后执行 `docker compose up -d`。该文件使用 Rust `v0.6.1` 镜像，用命名卷持久化 `/data`，发布同步端口 `36481/tcp` 与 `36481/udp`，并把管理界面保持在 `127.0.0.1:8888`。自托管 Hub 请使用 [`compose.hub.yaml`](compose.hub.yaml)。不要使用 `v0.6.0`。
+
 ### macOS 应用（仅支持 M 系列处理器）
 
 ```sh
 brew install --cask zhongkechen/tap/rustle-sync
 ```
 
-如需 **直接下载 `.dmg`**、**Linux 独立二进制**、**PyPI**、**crates.io**、**macOS 应用详情**，或 **守护进程 / Hub 模式** 说明，请参见[安装与运行模式](docs/installation.zh-CN.md)。
+如需 **直接下载 `.dmg`**、**Linux 独立二进制**、**PyPI**、**crates.io**、**macOS 应用详情**、**Docker Compose**，或 **守护进程 / Hub 模式** 说明，请参见[安装与运行模式](docs/installation.zh-CN.md)和 [Docker Compose](docs/docker-compose.zh-CN.md)。
 
 ## 设计对比
 
@@ -80,6 +84,7 @@ Rustle Sync、Resilio Sync 和 Syncthing 都可在对端之间同步文件，无
 
 - [用户手册](docs/user-manual.zh-CN.md)：从安装到首次同步验证及长期部署的完整指引。
 - [安装与运行模式](docs/installation.zh-CN.md)：Linux 独立二进制、macOS 应用详情、Homebrew、PyPI、crates.io、守护进程模式与 Hub 模式。
+- [Docker Compose](docs/docker-compose.zh-CN.md)：可重启的守护进程与 Hub 容器、数据卷、回环管理和升级。
 - [守护进程部署](docs/rustle-sync-daemon.zh-CN.md)：启动节点、配置监听地址、状态目录和管理认证。
 - [守护进程日常使用](docs/rustle-sync-usage.zh-CN.md)：创建和加入共享、选择性下载、恢复文件和双节点验证。
 - [高级共享](docs/rustle-sync-usage.zh-CN.md#高级共享)：邀请、审批和逐成员授权。

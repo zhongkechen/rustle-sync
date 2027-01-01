@@ -86,6 +86,6 @@ JSON 启动配置可写 `"link_url": "https://links.example.com/shares/open"`，
 
 链接数据放在 `#` 后，不随 HTTP 请求发送。落地页不存邀请、不接收文件上传，也不加载第三方资源。把完整网址当作密钥保管。接收端可直接粘贴链接，无须访问落地页；文件仍由对端直传或经现有中继传输。不在同一局域网时，请配置发现服务或随链接提供可访问的对端地址。
 
-Hub 运维人员能观察到什么、以及部署限制，见[威胁模型](threat-model.zh-CN.md)。
+Hub 运维人员能观察到什么、以及部署限制，见[威胁模型](threat-model.zh-CN.md)。默认关闭 Tracker 和 Relay 的 Compose 示例见 [Docker Compose](docker-compose.zh-CN.md#自托管-hub)。
 
 [返回文档目录](../README.zh-CN.md#更多详细文档)

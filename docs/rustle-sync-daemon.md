@@ -103,7 +103,7 @@ This is a JSON fragment to merge into the preceding config. Startup shares can e
 
 ## Next steps
 
-Once the node is running, follow the [usage guide](rustle-sync-usage.md) to create a share, join with a key, and verify sync on two nodes. For self-hosted discovery, relay, and link pages, see the separate [Hub guide](rustle-sync-hub.md). For assets, trust boundaries, and hardening, see the [threat model](threat-model.md).
+Once the node is running, follow the [usage guide](rustle-sync-usage.md) to create a share, join with a key, and verify sync on two nodes. For a Compose deployment of the published container images, see [Docker Compose](docker-compose.md). For self-hosted discovery, relay, and link pages, see the separate [Hub guide](rustle-sync-hub.md). For assets, trust boundaries, and hardening, see the [threat model](threat-model.md).
 
 [Back to the documentation index](../README.md#more-documentation)
 

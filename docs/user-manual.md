@@ -22,7 +22,7 @@ for the versions deployed. Never run two daemons on the same state volume.
 | Apple Silicon Mac desktop | [macOS app and bundled CLI](../README.md#macos-app-apple-silicon--m-series-only) |
 | Linux/macOS, using Python | [Python 3.13+ / PyPI](../README.md#python-package-pypi) |
 | Build your own native executable | [crates.io](../README.md#rust-package-cratesio) or [source checkout](development.md#set-up-a-checkout) |
-| Linux containers | [Version-tagged GHCR images](../README.md#container-images) |
+| Linux containers | [Version-tagged GHCR images](../README.md#docker-linux-amd64--arm64) and [Docker Compose](docker-compose.md) |
 | Homebrew | The [project tap](https://github.com/zhongkechen/homebrew-tap) publishes stable releases as a menu bar app cask for Apple Silicon and a standalone Rust CLI formula for macOS and Linux. |
 | Windows | Native support is still [tracked separately](https://github.com/zhongkechen/rustle-sync/issues/109); not a supported deployment target yet |
 
@@ -83,8 +83,10 @@ and [verify sync with two local nodes](rustle-sync-usage.md#verify-sync-with-two
 
 - [Daemon startup and systemd](rustle-sync-daemon.md#standalone-linux-binary-and-systemd):
   dedicated non-root service account and a private persistent state directory.
-- [Container deployment](../README.md#container-images): persist `/data`, keep
-  the config mount read-only, and give UID 10001 access only to intended shares.
+- [Container deployment](docker-compose.md): persist `/data`, keep
+  the config mount read-only, give UID 10001 access only to intended shares,
+  and keep management on host loopback. The shorter `docker run` form is in
+  the [README Quick Start](../README.md#docker-linux-amd64--arm64).
 - [Startup JSON and validation](rustle-sync-daemon.md#startup-configuration):
   use `serve --dump-sample-config` for a commented template and
   `serve --config config.json --print-config` to validate it. Do not log
