@@ -114,7 +114,8 @@ class DownstreamGate:
         self.server.server_close()
 
 
-def count_downstream_from(backup_port):
+def count_downstream_from(backup_port, *, release=None):
+    """Forward and count bytes; optionally hold both directions before authentication."""
     chunks = []
 
     class Forwarder(BaseRequestHandler):
@@ -126,6 +127,8 @@ def count_downstream_from(backup_port):
                     while True:
                         ready, _, _ = select(list(outlets), [], [])
                         for source in ready:
+                            if release is not None:
+                                release.wait()
                             data = source.recv(64 * 1024)
                             if not data:
                                 return
