@@ -27,7 +27,7 @@ Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool.
 
 ## Quick Start
 
-New to Rustle Sync? Follow the [user manual](docs/user-manual.md) from installation to your first verified sync and production deployment.
+New to Rustle Sync? Start from the [user manual](docs/user-manual.md) to find the installation, configuration, and usage guides.
 
 Stable `v0.6.1` supports Linux (`x86_64` and `aarch64`) and macOS on Apple Silicon (`arm64`). Keep backups before syncing important data and use separate state volumes when testing different implementations.
 
@@ -46,13 +46,17 @@ install -d -m 700 rustle-config &&
 
 Open <http://127.0.0.1:8888/gui/> and sign in with username `admin` and the generated password in `rustle-config/rustle-sync.json`. Keep the management port bound to host loopback, and mount directories to sync at paths writable by UID 10001.
 
+### Docker Compose (Linux `amd64` / `arm64`)
+
+Save the daemon example from [Installation and deployment — Docker Compose](docs/installation.md#docker-compose) as `compose.yaml`, create the config file and `shares/` directory described there, then run `docker compose up -d`. The example uses the Rust `v0.6.1` image, persists `/data` in a named volume, publishes sync ports `36481/tcp` and `36481/udp`, and keeps the management UI on `127.0.0.1:8888`. For a self-hosted Hub, use [Hub Docker Compose](docs/rustle-sync-hub.md#docker-compose). Do not use `v0.6.0`.
+
 ### macOS app (Apple Silicon / M-series only)
 
 ```sh
 brew install --cask zhongkechen/tap/rustle-sync
 ```
 
-Need the **direct `.dmg` download**, **standalone Linux binary**, **PyPI**, **crates.io**, **macOS app details**, or **Daemon / Hub mode** instructions? See [Installation and running modes](docs/installation.md).
+Need the **direct `.dmg` download**, **standalone Linux binary**, **PyPI**, **crates.io**, **macOS app details**, **Docker Compose**, or **daemon deployment** instructions? See [Installation and deployment](docs/installation.md), [daemon Docker Compose](docs/installation.md#docker-compose), and [Hub Docker Compose](docs/rustle-sync-hub.md#docker-compose).
 
 ## Design Comparison
 
@@ -78,15 +82,16 @@ Rustle Sync, Resilio Sync, and Syncthing all sync files between peers without re
 
 ### User guides
 
-- [User manual](docs/user-manual.md): step-by-step guide from installation to your first verified sync and production deployment.
-- [Installation and running modes](docs/installation.md): standalone Linux binary, macOS app details, Homebrew, PyPI, crates.io, Daemon mode, and Hub mode.
-- [Deploy the daemon](docs/rustle-sync-daemon.md): configure a sync node, listeners, state, and management authentication.
+- [User manual](docs/user-manual.md): index of installation, configuration, usage, Hub, CLI, API, and security guides.
+- [Installation and deployment](docs/installation.md): standalone Linux binary, macOS app details, Homebrew, PyPI, crates.io, daemon mode, systemd, [Docker Compose](docs/installation.md#docker-compose), ports, backup, and troubleshooting.
+- [Configuration guide](docs/configuration.md): startup file locations, JSONC syntax, precedence, secrets, validation, and annotated examples.
+- [Startup configuration reference](docs/configuration-reference.md): per-key types, fresh-state defaults, aliases, and persisted settings.
 - [Use a running node](docs/rustle-sync-usage.md): create and join shares, download selectively, restore files, and verify sync with two local nodes.
-- [Advanced sharing](docs/rustle-sync-usage.md#advanced-sharing): invitations, approvals, and per-member permissions.
-- [Hub guide](docs/rustle-sync-hub.md): self-host Tracker, Relay, DHT bootstrap, and the share-link landing page.
+- [Hub guide](docs/rustle-sync-hub.md): self-host Tracker, Relay, DHT bootstrap, the share-link landing page, and [Docker Compose](docs/rustle-sync-hub.md#docker-compose).
 - [Command-line usage](python/docs/cli.md): shared Rust/Python `cli`, `decrypt`, and `migrate` commands (list, pull, resume, publish, delete, offline F-replica recovery, and state migration).
-- [Management HTTP API reference](docs/management-api.md): authenticated REST status, configuration, share and transfer automation.
-- [Python API](python/docs/python-api.md): use Rustle Sync from Python.
+- [API reference](docs/management-api.md): management HTTP API (authentication, REST status, configuration, shares and transfers) and the Python Client API.
+- [Threat model](docs/threat-model.md): assets, trust boundaries, shipped protections, and known limitations.
+- [Security policy](SECURITY.md): supported versions and how to report a vulnerability privately.
 
 ### Development & contributing
 

@@ -4,7 +4,9 @@ English | [简体中文](configuration-reference.zh-CN.md)
 
 Part of the [user manual](user-manual.md). This reference describes the
 **shared startup JSON** accepted by the Python and Rust daemons in this
-repository. Defaults are for a fresh state volume with the field omitted;
+repository. For file locations, JSONC syntax, precedence, secrets, validation
+and annotated examples, see the [configuration guide](configuration.md).
+Defaults are for a fresh state volume with the field omitted;
 existing settings may take precedence. Values in `--dump-sample-config`
 are suggested overrides, not necessarily defaults. Windows native sync is
 not yet a supported deployment target.
@@ -225,6 +227,6 @@ See [transfer settings](rustle-sync-usage.md#scanning-bandwidth-limits-and-resum
 - `.sync/ID` is identity evidence, not configuration. Preserve it with its
   original volume; an absent/replaced mount pauses synchronization.
 
-Review the [daemon deployment guide](rustle-sync-daemon.md), [Hub guide](rustle-sync-hub.md),
-[DHT privacy tradeoffs](adr/0007-dht-peer-discovery.md) and [user manual](user-manual.md)
-before configuring a service or opening network listeners.
+Review the [configuration guide](configuration.md), [installation and deployment guide](installation.md), [Hub guide](rustle-sync-hub.md),
+[DHT privacy tradeoffs](adr/0007-dht-peer-discovery.md), [threat model](threat-model.md)
+and [user manual](user-manual.md) before configuring a service or opening network listeners.

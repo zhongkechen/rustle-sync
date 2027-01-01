@@ -297,9 +297,21 @@ peer for the signed root, not an echo of its request. A changed local
 availability is sent back even if the peer omitted its unchanged bitlist.
 Only a complete, digest-checked bitlist with the correct root, record
 order and piece-count bounds is cached (64 peers, up to 128 KiB each per
-folder). A hash-only reply can reuse a validated summary for that peer and
-root; it cannot supply new counts. Unsupported or missing summaries use the
-existing signed manifest fallback.
+folder). Compact records use the low nibble as the base state (`01`
+complete, `02` no pieces, `04` partial, `08` not advertised). Extra bits
+`10`/`20`/`40` do not change record length. `08` is valid for empty,
+directory, deleted, or unselected entries and means zero available pieces.
+A hash-only reply is valid when the requester already knows that peer's
+current availability digest: keep the previously verified record for that
+peer. Change detection compares the reply with that same peer's cached
+digest, not with the local availability digest. When both peers already
+share the signed root, reconciliation exchanges availability and checks
+local need; it does not download the file list merely because the two
+availability digests differ. Unsupported summaries still use the signed
+manifest fallback when local selected data is missing. Verbose reconcile
+logs include a sanitized `reason=` code for a full pull, such as
+`root_mismatch`, `no_checkpoint`, `bitlist_missing_no_cache`,
+`bitlist_hash_mismatch`, or `bitlist_decode_error`.
 
 A standard B selective reader with the same signed root can reconcile
 availability without directory or file-manifest requests. With no unmet
@@ -391,9 +403,9 @@ The signed-manifest regression runs as `--case test_large_signed_manifest_pages`
 
 An open state channel answers file, node and availability queries from the tree advertised by its latest `get_root`. An interleaved channel can advertise a newer snapshot. The daemon regression opens both channels on one tunnel, changes the share between requests and verifies each signed tree against its own advertised root.
 
-Selective-sync availability uses the v4 nonempty live-file state byte `08` for intentionally unselected content without advertised pieces, `02` for wanted content awaiting pieces, and `01` for complete content. Selection and eviction change the availability digest without changing the signed manifest root; a restarted node reconstructs the same state from persisted selection. A reader interpreting `08` treats it as zero available pieces, not a deleted file. The wire lifecycle regression verifies these distinctions, signature preservation, omitted bitlists for matching digests, and actual selected-file transfer and local-only eviction.
+Selective-sync availability uses the v4 state byte `08` for content that is not advertised, including unselected, empty, or ignored entries; `02` for wanted content awaiting pieces or for deletions; and `01` for complete selected content, including directories and zero-byte files. Local encoders apply that order: not selected first, then complete, then no pieces, otherwise partial. Extra flag bits on the state byte do not change record length. Selection and eviction change the availability digest without changing the signed manifest root; a restarted node reconstructs the same state from persisted selection. A reader interpreting `08` treats it as zero available pieces, not a deleted file. The wire lifecycle regression verifies these distinctions, signature preservation, omitted bitlists for matching digests, and actual selected-file transfer and local-only eviction.
 
-For read-only selective peers with an identical signed root, availability-only offers may be declined. A completed advertisement records only the observed root, remote availability digest, and exact local availability digest; it does not assert delivery. Unchanged polls skip the manifest only while locally selected files are complete. Changed availability, a different signed root, or missing/selected local data still triggers reconciliation. After a cached advertisement, the initiator briefly keeps the tunnel open for the other peer to initiate its own pull, including when only one side knows the other address. The inactive wait is two seconds, bounded by the existing operation deadline; ordinary non-advertising idle polls do not wait. Transient peer socket and redundant known-route connection failures remain in endpoint/verbose diagnostics while another peer has successfully reconciled the same share within a bounded health window. This window covers three maximum idle polls plus the socket timeout (51 seconds), or the operation timeout while an authenticated session is active (216 seconds). Discovery alone does not establish health. Expired evidence cannot suppress a continuing outage; local filesystem and protocol errors retain their normal handling.
+For read-only selective peers with an identical signed root, availability-only offers may be declined. A completed advertisement records only the observed root, remote availability digest, and exact local availability digest; it does not assert delivery. Unchanged polls skip the manifest while locally selected files are complete, even when the local and remote availability digests differ. A hash-only reply reuses that peer's previously observed digest. Changed signed root or missing selected local data still triggers reconciliation. After a cached advertisement, the initiator briefly keeps the tunnel open for the other peer to initiate its own pull, including when only one side knows the other address. The inactive wait is two seconds, bounded by the existing operation deadline; ordinary non-advertising idle polls do not wait. Transient peer socket and redundant known-route connection failures remain in endpoint/verbose diagnostics while another peer has successfully reconciled the same share within a bounded health window. This window covers three maximum idle polls plus the socket timeout (51 seconds), or the operation timeout while an authenticated session is active (216 seconds). Discovery alone does not establish health. Expired evidence cannot suppress a continuing outage; local filesystem and protocol errors retain their normal handling.
 
 The CLI bulk-publish cases check the complete directory and file contents. `test_cli_bulk_publish_to_peer_daemon` sends 300 files. `test_cli_publish_payload_after_full_manifest_page` puts the only payload after a directory and 127 empty files. The Rust CLI opens a new state channel for each 128-entry offer page and checks signed snapshots before continuing. This page size is a sender choice, not a protocol limit.
 

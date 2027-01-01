@@ -2,13 +2,13 @@
 
 [English](rustle-sync-hub.md) | 简体中文
 
-把 `rustle-sync hub` 跑在同步节点都能访问的主机上。Hub 帮对端互相发现，并在不能直连时中继流量。持有共享文件的设备仍各自运行[守护进程](rustle-sync-daemon.zh-CN.md)。Hub 不创建共享，也不存放文件副本；同一局域网或已知地址直连都可以不经 Hub。
+把 `rustle-sync hub` 跑在同步节点都能访问的主机上。Hub 帮对端互相发现，并在不能直连时中继流量。持有共享文件的设备仍各自运行[守护进程](installation.zh-CN.md)。Hub 不创建共享，也不存放文件副本；同一局域网或已知地址直连都可以不经 Hub。
 
 Tracker 和 Relay 会限制连接数、待确认路由数、发现记录及发送队列的大小。每个 Relay 对端最多保留 128 条路由，每个客户端 IP 最多保留 512 条路由。未确认的 `CONNECT` 路由会在 15 秒后过期。Relay 不允许替换仍在线的注册：对仍存活对端 ID 的新 `REGISTER` 会被拒绝，只有先前连接已经消失后才接受替换。替换时总会拆除遗留路由并向另一方发送 `CLOSE`。旧协议仍无法认证对未占用对端 ID 的注册请求。请将这些服务限制在可信网络或 VPN 内，不要把资源限制当作访问控制。Tracker 的 `la` 必须是长度为 4、6、16 或 18 字节的紧凑地址，`la_list` 最多包含 16 个这样的地址。同一 IP 地址的原始 UDP 通告可以刷新现有 Tracker 注册；在注册过期前，要换到另一个 IP 地址须通过流式连接重新注册。
 
 ## 在本机试跑
 
-先按 [安装与运行模式](installation.zh-CN.md) 安装 Rustle Sync。打开一个终端启动 Hub：
+先按 [安装与部署](installation.zh-CN.md) 安装 Rustle Sync。打开一个终端启动 Hub：
 
 ~~~sh
 rustle-sync hub --tracker 127.0.0.1:3000 --relay 127.0.0.1:3001 --conf 127.0.0.1:8080
@@ -31,6 +31,12 @@ rustle-sync hub \
   --public-host hub.example.com
 ~~~
 
+若要让 Hub HTTP 保持回环监听，同时在全部接口上提供 Tracker、Relay 和可选 DHT 引导，可以使用：
+
+```sh
+rustle-sync hub --tracker 0.0.0.0:3000 --relay 0.0.0.0:3001 --conf 127.0.0.1:8080 --dht 0.0.0.0:6881
+```
+
 | 服务 | 默认或示例端口 | 对端何时需要访问 |
 | --- | --- | --- |
 | Tracker | TCP 3000 | 需要发现同一共享中的其他对端时。 |
@@ -42,6 +48,85 @@ rustle-sync hub \
 因此同一 NAT 后的客户端共享限制。
 
 `--public-host` 改的是 `/sync.conf` 公告的主机名，不是监听地址或端口。IPv4 监听为通配地址且未设置该参数时，会公告 `127.0.0.1`。使用 NAT 或容器端口转发时，要保证公告端口对客户端可达；HTTP 反向代理不会自动开放 Tracker 和中继端口。需要公告 IPv6 地址时可用 `--public-host6`。`--refresh` 控制客户端刷新服务地址的间隔（默认 3600 秒）；`--peer-ttl` 控制 Tracker 注册的有效时间（默认 600 秒）。
+
+## Docker Compose
+
+把下面的内容保存为专用 Hub 目录中的 `compose.yaml`。它使用与[守护进程 Compose 示例](installation.zh-CN.md#docker-compose)相同的 Rust `v0.6.1` 镜像。守护进程上的共享在你启用之前不会使用 Tracker 和 Relay。除非传入 `--no-tracker` 或 `--no-relay`，`rustle-sync hub` 会在 TCP/UDP `3000` 启动 Tracker，并在 TCP `3001` 启动 Relay。本示例默认关闭这两个监听，并且只把 HTTP `8080` 发布到宿主机回环地址。
+
+```yaml
+name: rustle-sync-hub
+
+services:
+  hub:
+    image: ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1
+    container_name: rustle-sync-hub
+    restart: unless-stopped
+    user: "10001:10001"
+    command:
+      - hub
+      - --no-tracker
+      - --no-relay
+      - --conf
+      - 0.0.0.0:8080
+    ports:
+      - "127.0.0.1:8080:8080"
+```
+
+```sh
+docker compose up -d
+curl -fsS http://127.0.0.1:8080/sync.conf
+curl -fsS http://127.0.0.1:8080/link -o /dev/null
+```
+
+关闭 Tracker 和 Relay 后，`/sync.conf` 会返回空的 `trackers` 与 `relays` 列表。若要对端互相发现或中继，改用下面的服务定义：
+
+```yaml
+name: rustle-sync-hub
+
+services:
+  hub:
+    image: ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1
+    container_name: rustle-sync-hub
+    restart: unless-stopped
+    user: "10001:10001"
+    command:
+      - hub
+      - --tracker
+      - 0.0.0.0:3000
+      - --relay
+      - 0.0.0.0:3001
+      - --conf
+      - 0.0.0.0:8080
+      - --public-host
+      - hub.example.com
+    ports:
+      - "3000:3000/tcp"
+      - "3000:3000/udp"
+      - "3001:3001/tcp"
+      - "127.0.0.1:8080:8080"
+```
+
+把 `hub.example.com` 换成每个对端都能解析的名称。然后在需要使用它们的共享上启用 Tracker 和 Relay。可选 DHT 引导需要 `--dht 0.0.0.0:6881` 以及发布 UDP `6881`。请让 Hub HTTP 保持在回环地址，由反向代理终止 TLS；Hub 本身不终止 TLS。通过代理发布 HTTP 不会自动开放 Tracker 或 Relay。
+
+```caddy
+hub.example.com {
+  reverse_proxy 127.0.0.1:8080
+}
+```
+
+```nginx
+server {
+  listen 443 ssl;
+  server_name hub.example.com;
+  # 在此配置 ssl_certificate 与 ssl_certificate_key。
+  location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+  }
+}
+```
+
+若其他主机必须在没有代理的情况下访问 `/sync.conf`，请把发布改为 `8080:8080`，而不是回环映射，并把该端口限制给你的对端。升级时先停止服务，修改镜像标签，再拉取并重新启动。用 `docker compose logs -f hub` 查看日志。
 
 ## 让守护进程使用 Hub
 
@@ -85,5 +170,7 @@ JSON 启动配置可写 `"link_url": "https://links.example.com/shares/open"`，
 - **已有的原版邀请：** 落地页可在用户点击后通过 `btsync:` 交给已安装的客户端。这不代表实现了高级共享邀请、审批或其他原版服务。
 
 链接数据放在 `#` 后，不随 HTTP 请求发送。落地页不存邀请、不接收文件上传，也不加载第三方资源。把完整网址当作密钥保管。接收端可直接粘贴链接，无须访问落地页；文件仍由对端直传或经现有中继传输。不在同一局域网时，请配置发现服务或随链接提供可访问的对端地址。
+
+Hub 运维人员能观察到什么、以及部署限制，见[威胁模型](threat-model.zh-CN.md)。
 
 [返回文档目录](../README.zh-CN.md#更多详细文档)

@@ -184,13 +184,15 @@ def availability_counts(entries, bits):
             raise ValueError("Invalid availability bitlist")
         flag = bits[offset]
         offset += 1
-        if flag == 1 and main[b"state"] == 1:
+        base = flag & 0x0F
+        # Extra bits 0x10/0x20/0x40 do not change record length.
+        if base == 1 and main[b"state"] == 1:
             have = count
-        elif flag == 2 and (main[b"state"] == 2 or count > 0):
+        elif base == 2:
             have = 0
-        elif flag == 8 and main[b"state"] == 1 and main[b"type"] in (1, 5) and count > 0:
-            have = 0  # An unselected entry is not a source for pieces.
-        elif flag == 4 and main[b"state"] == 1 and offset + 8 <= len(bits):
+        elif base == 8:
+            have = 0  # Not advertised as a piece source, including empty entries.
+        elif base == 4 and main[b"state"] == 1 and offset + 8 <= len(bits):
             have = int.from_bytes(bits[offset:offset + 4], "little")
             offset += 8  # The trailing 4 bytes describe the remote piece bitmap.
             if not 0 < have < count:
