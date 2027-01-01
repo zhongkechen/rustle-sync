@@ -88,7 +88,7 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 | 一次性发送文件、归档历史版本及恢复 | [文件发送及归档](rustle-sync-usage.zh-CN.md#文件发送归档与恢复)和[离线 F 恢复](../python/docs/cli.zh-CN.md#从加密副本离线恢复) |
 | 自动化一次性列举、拉取、续传、发布及删除 | [CLI 命令参考](cli-reference.zh-CN.md)、[共用 CLI 指南](../python/docs/cli.zh-CN.md) |
 | 导入已停止客户端的数据 | [迁移](../python/docs/cli.zh-CN.md#迁移已停止客户端的状态) |
-| 排查问题或自动化管理 | [诊断](rustle-sync-usage.zh-CN.md#状态与诊断)、[管理 HTTP API 参考](management-api.zh-CN.md)、[Python API](../python/docs/python-api.zh-CN.md) |
+| 排查问题或自动化管理 | [诊断](rustle-sync-usage.zh-CN.md#状态与诊断)、[管理 HTTP API](management-api.zh-CN.md#管理-http-api)、[Python API](management-api.zh-CN.md#python-api) |
 
 ## 安全备份与升级
 

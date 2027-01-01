@@ -1,16 +1,33 @@
-# Management HTTP API reference
+# API reference
 
 English | [简体中文](management-api.zh-CN.md)
 
-Part of the [user manual](user-manual.md). These are Rustle Sync's management
-routes for a **running daemon**, not the peer protocol or the Python
-[one-shot Client API](../python/docs/python-api.md). The same management
-interface is used with either daemon. Use the documentation for the version
-you deploy; this is an overview of supported methods and common fields, not
-a promise that every response field or legacy action is interchangeable with
-another Sync product.
+Part of the [user manual](user-manual.md). This page covers the two
+programmatic ways to automate Rustle Sync: the management HTTP API of a
+**running daemon**, and the Python [Client API](#python-api) for one-shot
+peer operations. Neither is the peer protocol. Use the documentation for
+the version you deploy.
 
-## Connect and authenticate
+## Choose an automation interface
+
+| Interface | Use it when | Credentials |
+| --- | --- | --- |
+| [Management HTTP API](#management-http-api) | You need to inspect or change a running node: status, settings, shares, jobs and diagnostics. The same REST interface is used with either the Rust or Python daemon. | Management authentication for that daemon (`webui.login` / password, `webui.api_key`, or a REST token). |
+| [Python API](#python-api) | A Python program should list, pull, resume, publish or delete against one known peer and one share key, without driving the local daemon. | A peer address, TCP port and share key. This is not HTTP management authentication. |
+| [Shared CLI](../python/docs/cli.md) | The same one-shot list/pull/resume/publish/delete operations should run from a shell, with either executable. | The same peer address and share key as the Python Client. |
+
+The HTTP overview below lists supported methods and common fields. It is
+not a promise that every response field or legacy action is interchangeable
+with another Sync product. For CLI flags and listing format, see the
+[command-line usage](../python/docs/cli.md) and
+[CLI command reference](cli-reference.md).
+
+## Management HTTP API
+
+These are Rustle Sync's management routes for a **running daemon**. The
+same management interface is used with either daemon.
+
+### Connect and authenticate
 
 The example base address is `http://127.0.0.1:8888/api/v2`. Use the actual
 management address and port, not the peer TCP/uTP port. On a remote node,
@@ -90,7 +107,7 @@ a verifying SSL context (for a private CA, use
 certificate verification. Keep a read-only status script separate from
 automation that changes settings or files.
 
-## Request and response conventions
+### Request and response conventions
 
 All paths in the following tables are **relative to /api/v2**. Use `GET` to
 read status; for updates use the listed method, JSON object bodies with
@@ -122,7 +139,7 @@ Do not rely on identical human-readable error text or identical response
 bodies following a disconnect. A successful rescan or update does not
 assert that a remote peer has received the files.
 
-## Node and settings
+### Node and settings
 
 | Method and path | Purpose / commonly used fields |
 | --- | --- |
@@ -144,7 +161,7 @@ For a portable workflow use the Web UI weekly schedule (its legacy
 `getscheduler` / `setscheduler` actions work in both implementations).
 Do not treat a 404 from Python as evidence that scheduling is unavailable.
 
-## Ordinary and encrypted shares
+### Ordinary and encrypted shares
 
 | Method and path | Purpose / commonly used fields |
 | --- | --- |
@@ -181,7 +198,7 @@ version, including replacing a file if explicitly requested. Read the
 [usage and safety guide](rustle-sync-usage.md#file-transfers-archives-and-recovery)
 before these operations.
 
-## Advanced shares and linked devices
+### Advanced shares and linked devices
 
 Advanced shares:
 - `GET /advanced` lists local roles; `POST /advanced` creates an owner or
@@ -203,7 +220,7 @@ Linked devices:
   Read [linked-device folder removal](rustle-sync-usage.md#remove-a-folder-from-my-devices)
   before removing a share from all devices.
 
-## One-time transfer jobs
+### One-time transfer jobs
 
 | Method and path | Purpose / commonly used fields |
 | --- | --- |
@@ -223,7 +240,7 @@ peer alone does not prove the files were received. Inspect the receiver's job
 state and verify file contents. Recover needed staging files before deleting
 a failed job. Links contain sensitive capabilities; never put them in logs.
 
-## Diagnostics and further references
+### Diagnostics and further references
 
 Use `GET /client/history`, `GET /events?after=0&timeout=25`,
 `GET /notifications`, `GET /alerts`, `GET /client/session`,
@@ -241,10 +258,94 @@ See [shared management tests](../e2e/test_management.py),
 [HTTPS tests](../e2e/test_management_tls.py), and the actual implementations
 ([Python REST](../python/rustle_sync/http_api.py),
 [Rust REST](../rust/src/daemon.rs)) for precise details not tabulated here.
-The [one-shot Python Client API](../python/docs/python-api.md) takes a
-peer address and share key, not HTTP management credentials.
+
+## Python API
+
+The Python `Client` talks to one known peer with a share key. It does not
+use HTTP management credentials and does not start or configure a local
+daemon. Importing `Client` on native Windows currently raises
+`NotImplementedError`; synchronization there is not supported yet.
+
+```python
+from pathlib import Path
+
+from rustle_sync import Client
+
+client = Client(
+    "192.0.2.10",
+    36481,
+    Path("share-key").read_bytes(),
+    peer_id_file="peer.id",
+)
+for entry in client.list_entries(include_deleted=True):
+    print(entry.path, entry.entry_type, entry.state, entry.size)
+client.pull("download", delete=False, cache=".pieces")
+```
+
+`Client` also provides `list_files()`, `resume()`, `publish()`, and `delete()`.
+The same operations are available from the [shared CLI](../python/docs/cli.md).
+Keep the key file and persistent peer ID outside shared directories. Do not
+paste read-write keys into logs or issues.
+
+### Connect to a peer
+
+```python
+Client(
+    address, port, key, *,
+    peer_id=None, peer_id_file=None, docker_network=None,
+)
+```
+
+- `address` is an IPv4 or IPv6 address (`str` or `ipaddress` object). An
+  IPv4-mapped IPv6 address is stored as IPv4.
+- `port` is the peer TCP port, from 1 to 65535. This is not the management
+  HTTP port.
+- `key` is the share key as `bytes` or ASCII text; surrounding whitespace is
+  stripped. Standard shares use A/B or G/H, encrypted shares use D/E/F, and
+  device linking uses M. Publishing and deleting require a read/write A, D,
+  G or M key. An F key stores ciphertext and cannot decrypt it.
+- Specify at most one of `peer_id` (20 raw bytes) and `peer_id_file`. A peer
+  ID file may contain 20 raw bytes or 40 hexadecimal characters; if the path
+  does not exist, a new ID is created and saved. If neither is given, a new
+  ID is generated for that `Client`.
+- `docker_network`, when set, must name an internal Docker network. The
+  client then reaches the peer through that lab relay. Leave it unset for a
+  direct TCP connection.
+
+`from rustle_sync import Client, RemoteFile, RemoteEntry` is the public
+import. Each method opens its own connection.
+
+### List files and entries
+
+| Method | Result |
+| --- | --- |
+| `list_files()` | Live regular files as `RemoteFile` values (`path`, `size`, `pieces`, `available_pieces`), sorted by path |
+| `list_entries(*, include_deleted=False)` | Files, directories, symlinks and extended attributes as `RemoteEntry` values, optionally including deletion records |
+
+`RemoteEntry` fields are `path`, `entry_type`, `state`, `size`, `pieces`,
+`available_pieces`, and optional `mtime`, `perm` and `link`. Manifest types
+are `1` file, `2` directory, `3` symlink and `5` extended attribute; states
+are `1` live and `2` deleted. With a D or E key, listing decrypts names and
+metadata. With an F key, listing returns the stored ciphertext paths.
+
+### Pull, resume, publish and delete
+
+| Method | Purpose |
+| --- | --- |
+| `pull(output, *, delete=False, cache=None)` | Download one snapshot into `output` and return the verified file count. Reuse `cache` on later runs. Pass `delete=True` only if remote deletion records should remove local entries. |
+| `resume(name, output, cache, *, extra_peers=())` | Resume one root or nested file through the piece `cache`. `extra_peers` is a sequence of `(address, port)` fallbacks. Returns the output `Path`. |
+| `publish(source, *, remote_path=None, replace=False)` | Publish a regular file, symlink or directory tree. `remote_path` defaults to the source name. Use `replace=True` only to overwrite existing entries. A selective-sync placeholder cannot be published explicitly and is omitted from directory publication. |
+| `delete(remote_path, *, recursive=False)` | Publish a signed deletion for a live remote file or directory. Deleting a nonempty directory requires `recursive=True`. Returns the number of tombstones written. |
+
+A successful `pull` or `publish` against one peer does not by itself prove
+that every other peer has the same files. Verify contents on the destination
+you care about. For parameters not tabulated here, see the
+[client source](../python/rustle_sync/client.py) and
+[command-line entry point](../python/rustle_sync/__main__.py).
 
 Before reporting a problem, remove private paths, identities, IP addresses,
 passwords, API credentials, tokens and share keys/links from request or response
 examples. Do not attach actual state databases. Start from the
 [user manual](user-manual.md) to verify a disposable share first.
+
+[Back to the documentation index](../README.md#more-documentation)

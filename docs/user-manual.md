@@ -129,7 +129,7 @@ all these ports publicly.
 | Send files once, archive older versions, recover data | [Transfers and archives](rustle-sync-usage.md#file-transfers-archives-and-recovery) and [offline F recovery](../python/docs/cli.md#offline-recovery-from-an-encrypted-replica) |
 | Automate one-shot list/pull/resume/publish/delete | [CLI command reference](cli-reference.md), [shared CLI guide](../python/docs/cli.md) |
 | Import a stopped client's data | [Migration](../python/docs/cli.md#migrate-a-stopped-clients-state) |
-| Inspect a problem or automate management | [Diagnostics](rustle-sync-usage.md#status-and-diagnostics), [management API reference](management-api.md), [Python API](../python/docs/python-api.md) |
+| Inspect a problem or automate management | [Diagnostics](rustle-sync-usage.md#status-and-diagnostics), [management HTTP API](management-api.md#management-http-api), [Python API](management-api.md#python-api) |
 
 ## Back up and upgrade safely
 
