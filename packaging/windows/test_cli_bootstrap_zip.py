@@ -14,7 +14,8 @@ import zipfile
 
 from cli_bootstrap_zip import (
     archive_bytes, archive_name, checksum_line, digest, source_version,
-    validate_pe, verify_archive, write_archive, check_executable, EXE, LICENSE, MANIFEST, NOTICE,
+    validate_pe, verify_archive, write_archive, check_executable, windows_runtime_environment,
+    EXE, LICENSE, MANIFEST, NOTICE,
 )
 
 
@@ -124,6 +125,17 @@ class BootstrapZipTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("must not run in a tag workflow", result.stderr)
             self.assertFalse(output.exists())
+
+    def test_windows_environment_normalizes_keys_and_filters_tool_paths(self):
+        for name in ("SYSTEMROOT", "SystemRoot", "systemroot"):
+            with self.subTest(name=name):
+                root = Path("Windows")
+                source = {name: str(root), "Path": "compiler", "OPENSSL_CONF": "external",
+                          "openssl_modules": "external", "TEMP": "tmp"}
+                env = windows_runtime_environment(source)
+                self.assertEqual(env, {"SYSTEMROOT": str(root), "PATH": os.pathsep.join(
+                    (str(root / "System32"), str(root))), "TEMP": "tmp"})
+                self.assertEqual(source["Path"], "compiler")
 
     def test_native_version_mismatch_is_rejected_without_running_fixture(self):
         version = source_version()

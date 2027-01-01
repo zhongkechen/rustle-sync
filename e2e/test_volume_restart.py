@@ -26,11 +26,23 @@ def require(condition, message):
         raise AssertionError(message)
 
 
+def storage_lock_rejected(result):
+    """Only a storage-lock diagnostic can establish exclusive state ownership."""
+    message = result.stderr.lower()
+    return (result.returncode != 0
+            and b"address already in use" not in message
+            and (b"the storage directory is already in use" in message
+                 or b"daemon storage is already in use" in message))
+
+
 def restart(target_command, peer_command, initial, fmt="ab"):
     with tempfile.TemporaryDirectory(prefix="rustle-state-restart-") as folder:
         root = Path(folder)
-        a_peer, a_http, b_peer, b_http = allocate_ports(4)
+        a_peer, a_http, b_peer, b_http, lock_peer, lock_http = allocate_ports(6)
         node = target_command.make(initial, root / "restart", a_peer, a_http)
+        # A second launch uses the same storage, but two independently allocated
+        # listener ports. A missing storage lock cannot pass on a bind failure.
+        contender = target_command.make("contender", node.root, lock_peer, lock_http)
         follower = peer_command.make("follower", root / "follower", b_peer, b_http)
         try:
             node.start(10)
@@ -48,14 +60,20 @@ def restart(target_command, peer_command, initial, fmt="ab"):
                      lambda: target.is_file() and target.read_bytes() == b"before the restart")
             node.http("PATCH", "client", {"paused": True})
 
-
+            require(contender.state == node.state,
+                    "the contender must open the same state directory")
+            require({contender.peer_port, contender.http_port}.isdisjoint({a_peer, a_http, b_peer, b_http}),
+                    "the contender must have fresh listener ports")
             blocked = subprocess.run(
-                node.launch_command(),
-                cwd=node.root, capture_output=True, timeout=8,
+                contender.launch_command(),
+                cwd=contender.root, capture_output=True, timeout=8,
             )
-
-            require(blocked.returncode != 0 and b"already in use" in blocked.stderr.lower(),
-                    "the second daemon must reject the occupied state directory")
+            require(storage_lock_rejected(blocked),
+                    "the second daemon must reject the occupied state directory, not a listener")
+            require(node.http("GET", "client")["peerid"] == identity,
+                    "the original daemon must remain usable after the contender was rejected")
+            require(node.http("GET", f"folders/{key}")["path"] == str(node.share),
+                    "the original daemon must retain its share after a rejected contender")
 
             node.stop()
 

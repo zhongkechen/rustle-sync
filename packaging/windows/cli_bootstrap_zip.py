@@ -155,6 +155,17 @@ def verify_archive(path, binary, license_bytes, version):
     return extracted
 
 
+def windows_runtime_environment(environ):
+    # Windows environment names are case-insensitive; CPython normalizes
+    # os.environ keys to uppercase, but an ordinary dict is case-sensitive.
+    env = {name.upper(): value for name, value in environ.items()}
+    system_root = Path(env["SYSTEMROOT"])
+    env["PATH"] = os.pathsep.join((str(system_root / "System32"), str(system_root)))
+    env.pop("OPENSSL_CONF", None)
+    env.pop("OPENSSL_MODULES", None)
+    return env
+
+
 def check_executable(binary, version):
     """Use the real Windows executable and reject an actual runtime-enabled binary."""
     with TemporaryDirectory(prefix="rustle-zip-check-") as temp:
@@ -162,9 +173,13 @@ def check_executable(binary, version):
         exe = root / EXE
         exe.write_bytes(binary)
 
+        env = os.environ.copy()
+        if os.name == "nt":
+            env = windows_runtime_environment(env)
+
         def run(*args):
             return subprocess.run(
-                [str(exe), *args], cwd=root, capture_output=True, text=True,
+                [str(exe), *args], cwd=root, env=env, capture_output=True, text=True,
                 timeout=20, check=False,
             )
 
@@ -175,19 +190,28 @@ def check_executable(binary, version):
         if result.returncode != 0 or any(name not in result.stdout for name in
                                         ("serve", "hub", "cli", "migrate", "decrypt")):
             raise ValueError("Bootstrap executable is missing expected CLI help")
+        for command in ("serve", "hub", "cli", "migrate", "decrypt"):
+            result = run(command, "--help")
+            if (result.returncode != 0 or "Usage:" not in result.stdout
+                    or command not in result.stdout or result.stderr):
+                raise ValueError(f"Bootstrap {command} help is unavailable")
         result = run("serve", "--print-config")
         if result.returncode != 0 or json.loads(result.stdout) != {}:
             raise ValueError("Bootstrap executable failed non-mutating config inspection")
         # A runtime-enabled binary is intentionally not eligible for this
         # development artifact. The missing config also prevents startup.
-        result = run("serve", "--storage", "state", "--config", "missing.json")
-        if (
-            result.returncode != 1
-            or "Native Windows sync operations are not supported yet"
-            not in result.stderr
-            or result.stdout
+        for args in (
+            ("serve", "--storage", "state", "--config", "missing.json"),
+            ("hub",),
+            ("cli", "--peer", "127.0.0.1:1", "--key-file", "missing.key", "list"),
+            ("migrate", "missing-source", "output"),
+            ("decrypt", "--key-file", "missing.key", "db", "folder", "output"),
         ):
-            raise ValueError("Executable did not explicitly refuse Windows sync")
+            result = run(*args)
+            if (result.returncode != 1 or
+                    "Native Windows sync operations are not supported yet" not in result.stderr
+                    or result.stdout):
+                raise ValueError(f"Executable did not explicitly refuse Windows {args[0]}")
         if sorted(item.name for item in root.iterdir()) != [EXE]:
             raise ValueError("Inspection unexpectedly modified the extracted directory")
 

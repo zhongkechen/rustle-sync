@@ -22,6 +22,7 @@ from disk_contract import decode, encode
 from fixtures import DaemonTestCase
 from http_helpers import wait_until
 from profiles import requires_version
+from relay_retry_tracker import RelayRetryTracker
 from sync_scenarios import observe_for, progress, wait_for
 from test_recovery import count_downstream_from
 from standard_tls_peer import context, exchange
@@ -363,54 +364,20 @@ class DiscoveryTests(DaemonTestCase):
 
     @requires_version("v2", feature="discovery")
     def test_relay_fallback_preserves_failed_direct_retry_history(self):
-        # Only the tested target receives the synthetic Tracker addresses.
-        # The two loopback listeners reject actual TCP handshakes; the real
-        # assisting peer supplies data over the real relay and later TCP.
+        # The tested target sees two rejecting routes and later one usable
+        # source route. The assisting peer must also discover the target to
+        # establish Relay, but receives only a separate non-forwarding port.
         key = exchange({"operation": "generate"})
         share = bytes.fromhex(key["share"])
-        registered, recover = Event(), Event()
         lock = Lock()
-        source_id = target_id = None
         failed_times = [[], []]
         failed_ports = []
 
-        def compact(port):
-            return socket.inet_aton(LOOPBACK) + struct.pack("!H", port)
-
-        class Tracker(socketserver.StreamRequestHandler):
-            def handle(self):
-                nonlocal source_id
-                self.request.settimeout(5)
-                try:
-                    while header := self.rfile.read(4):
-                        size = struct.unpack("!I", header)[0]
-                        if size == 0:
-                            continue
-                        if size > 8192:
-                            return
-                        request = decode(self.rfile.read(size))
-                        if request.get(b"m") != b"get_peers":
-                            continue
-                        peers = []
-                        if request.get(b"share") == share:
-                            with lock:
-                                pid = request[b"peer"]
-                                if target_id is None:
-                                    source_id = pid
-                                    registered.set()
-                                elif pid == target_id and source_id:
-                                    routes = [*failed_ports]
-                                    if recover.is_set():
-                                        routes.insert(0, recovered_port)
-                                    peers = [{b"p": source_id, b"a": compact(routes[0]),
-                                              b"la_list": encode([compact(port) for port in routes[1:]])}]
-                        reply = encode({b"m": b"peers", b"share": request[b"share"], b"peers": peers})
-                        self.wfile.write(struct.pack("!I", len(reply)) + reply)
-                except (OSError, EOFError):
-                    return
-
-        tracker_server = socketserver.ThreadingTCPServer((LOOPBACK, 0), Tracker)
-        tracker_server.daemon_threads = True
+        # BaseRequestHandler accepts and closes; it never forwards to a daemon.
+        reject_target = socketserver.ThreadingTCPServer((LOOPBACK, 0), socketserver.BaseRequestHandler)
+        reject_target.daemon_threads = True
+        target_reject_port = self.serve_fixture(reject_target)
+        tracker_server = RelayRetryTracker(share, target_reject_port)
         tracker = self.serve_fixture(tracker_server)
         relay_port, conf_port = next(self.ports)
         with self.start_hub(conf_port, "--no-tracker", "--public-host", LOOPBACK, relay_port=relay_port):
@@ -438,10 +405,10 @@ class DiscoveryTests(DaemonTestCase):
                 failed_ports.append(self.serve_fixture(rejected))
             recovered, _ = count_downstream_from(source.peer_port)
             recovered_port = self.serve_fixture(recovered)
-            wait_for("assisting peer registered", 10, registered.is_set)
+            wait_for("assisting peer registered", 10, tracker_server.registered.is_set)
             target = self.start_node("relay-retry-target", **settings)
-            with lock:
-                target_id = bytes.fromhex(target.http("GET", "client")["peerid"])
+            target_id = bytes.fromhex(target.http("GET", "client")["peerid"])
+            tracker_server.set_target(target_id, failed_ports, recovered_port)
             folder = target.http("POST", "folders", {
                 "secret": key["read_key"], "path": str(target.share), **prefs,
             })
@@ -494,7 +461,7 @@ class DiscoveryTests(DaemonTestCase):
             print(f"Target outbound contact totals: {stats}", flush=True)
             # A newly advertised real route must not inherit the failed routes'
             # backoff or wait for their deadlines.
-            recover.set()
+            tracker_server.recover.set()
             wait_for("new reachable route reconciles directly", 15, lambda: any(
                 row.get("online") and row.get("transport") == "tcp"
                 for row in target.http("GET", f"folders/{folder['id']}/peers")["peers"]

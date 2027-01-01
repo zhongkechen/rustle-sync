@@ -9,7 +9,7 @@ from select import select
 import subprocess
 import sys
 
-from client_adapters import LOOPBACK
+from client_adapters import AdapterHTTPError, LOOPBACK
 from disk_contract import data, decode
 from fixtures import DaemonTestCase
 from profiles import requires_version
@@ -71,18 +71,42 @@ class InvitationLifecycleTests(DaemonTestCase):
         owner = self.start_node("lifecycle-owner")
         fid = owner.http("POST", "advanced", {"path": str(owner.share)})["id"]
         route = f"advanced/{fid}/invites"
-        for invalid_ttl in (0, 7 * 24 * 60 * 60 + 1):
-            with self.assertRaises(RuntimeError):
-                owner.http("POST", route, {"ttl": invalid_ttl})
-        retained = owner.http("POST", route, {"ttl": 120})
-        revoked = owner.http("POST", route, {"ttl": 120})
-        expiring = owner.http("POST", route, {"ttl": 3})
 
         def active():
             records = owner.http("GET", route)["invites"]
             self.assertTrue(all(set(record) == {"id", "expires_at"} for record in records))
+            self.assertEqual(len({entry["id"] for entry in records}), len(records))
             return {entry["id"]: entry["expires_at"] for entry in records}
 
+        self.assertEqual(active(), {})
+        retained = owner.http("POST", route, {"ttl": 120})
+        expected = {retained["id"]: retained["expires_at"]}
+        self.assertEqual(active(), expected)
+        for invalid_ttl in (0, 7 * 24 * 60 * 60 + 1):
+            with self.subTest(ttl=invalid_ttl):
+                with self.assertRaises(AdapterHTTPError) as rejected:
+                    owner.http("POST", route, {"ttl": invalid_ttl})
+                self.assertEqual(rejected.exception.status, 400)
+                self.assertEqual(active(), expected)
+        # A successful read alone does not establish that an invalid
+        # invitation was never persisted. Restart the target before expiry
+        # and verify the exact surviving valid invitation.
+        owner.stop()
+        [(raw,)] = data(owner, "SELECT data FROM advanced_shares WHERE folder = ?", (fid,))
+        persisted = decode(raw)
+        # GET hides expired entries, so it cannot catch a persisted invalid
+        # zero-TTL invite. Inspect only the stopped target's state; never
+        # print invitation tokens (including in failed assertions).
+        for field in (b"invites", b"invite_expiry", b"invite_ids"):
+            self.assertEqual(len(persisted[field]), 1, f"Unexpected stored {field!r} count")
+        self.assertTrue(set(persisted[b"invites"]) == set(persisted[b"invite_expiry"])
+                        == set(persisted[b"invite_ids"]), "Inconsistent stored invitation keys")
+        self.assertTrue(list(persisted[b"invite_ids"].values()) == [bytes.fromhex(retained["id"])],
+                        "Wrong invitation retained")
+        owner.start(10)
+        self.assertEqual(active(), expected)
+        revoked = owner.http("POST", route, {"ttl": 120})
+        expiring = owner.http("POST", route, {"ttl": 3})
         self.assertLess(expiring["expires_at"], retained["expires_at"])
         self.assertEqual(active()[retained["id"]], retained["expires_at"])
         self.assertEqual(owner.http("DELETE", f"{route}/{revoked['id']}"), {"id": revoked["id"]})

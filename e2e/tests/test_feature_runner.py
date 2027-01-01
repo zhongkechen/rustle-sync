@@ -27,6 +27,8 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
     from sync_scenarios import wait_for
     from profiles import select_cases
     import test_manifest_pages
+    import test_invitation_lifecycle
+    import test_management
 
 
 class FeatureRunnerTests(unittest.TestCase):
@@ -289,6 +291,19 @@ os._exit(0)
         for name in names:
             with self.subTest(name=name):
                 self.assertEqual(self.list_cases(*arguments, "--case", name), {name})
+
+    def test_management_profiles_follow_personal_capability_baselines(self):
+        baseline = {
+            "test_receive_directory_prompt_setting_is_shared_and_persistent",
+            "test_folder_status_reports_sync_activity_and_preferences",
+            "test_folder_known_hosts_can_be_replaced_atomically_and_persisted",
+        }
+        selective = "test_folder_status_preserves_download_when_selective_sync_enabled"
+        for profile in ("v2", "v3", "rustle", "all"):
+            with self.subTest(profile=profile):
+                names = self.list_cases("--profile", profile, "--feature", "management")
+                self.assertLessEqual(baseline, names)
+                self.assertEqual(selective in names, profile != "v2")
 
     def test_standard_workflow_profiles_follow_the_share_protocol(self):
         baseline = self.list_cases("--profile", "v2")
@@ -586,6 +601,54 @@ os._exit(0)
             self.assertEqual(row["peer_fixture"], "signed-manifest page writer")
             self.assertEqual(row["result"], "passed")
             self.assertIn("Target against protocol fixture", render_summary(report))
+
+    def test_signed_denial_fixture_scope_in_fixture_only_and_mixed_selections(self):
+        from reporting import render_summary
+
+        name = "test_owner_redelivers_signed_denial_on_new_substream"
+        ordinary = "test_advanced_owner_denies_pending_enrollment"
+        original = getattr(test_invitation_lifecycle.InvitationLifecycleTests, name)
+        # Patch the test body, not the runner or decorators: exercise the
+        # actual selection, context and report code without network I/O.
+        @wraps(original)
+        def fixture_scope(case):
+            self.assertIsNotNone(case.command)
+            self.assertIsNone(case.peer_command)
+
+        @wraps(getattr(test_management.ManagementTests, ordinary))
+        def ordinary_scope(case):
+            self.assertIsNotNone(case.command)
+            self.assertIsNotNone(case.peer_command)
+
+        with TemporaryDirectory() as root, redirect_stderr(StringIO()):
+            path = Path(root) / "report.json"
+            args = ["--target-adapter", "rustle_adapter:RustleAdapter",
+                    "--peer-adapter", "client_adapters:PeerAdapter",
+                    "--profile", "rustle", "--case", name, "--report-json", str(path)]
+            with (patch.object(test_invitation_lifecycle.InvitationLifecycleTests, name, fixture_scope),
+                  patch.object(test_management.ManagementTests, ordinary, ordinary_scope),
+                  patch.object(RustleAdapter, "suite_context", return_value=nullcontext()),
+                  patch.object(PeerAdapter, "suite_context", return_value=nullcontext()) as peer_context):
+                for mixed in (False, True):
+                    with self.subTest(mixed=mixed):
+                        peer_context.reset_mock()
+                        self.assertEqual(main(args + (["--case", ordinary] if mixed else [])), 0)
+                        if mixed:
+                            peer_context.assert_called_once()
+                        else:
+                            peer_context.assert_not_called()
+                        report = json.loads(path.read_text())
+                        rows = {row["name"]: row for row in report["cases"]}
+                        self.assertEqual(set(rows), {name, ordinary} if mixed else {name})
+                        self.assertEqual(rows[name]["peer_fixture"], "signed denial verifier")
+                        scope = "Target against protocol fixture: signed denial verifier"
+                        self.assertEqual(rows[name]["scope"], scope)
+                        self.assertEqual(rows[name]["result"], "passed")
+                        self.assertIn(scope, render_summary(report))
+                        if mixed:
+                            self.assertNotIn("peer_fixture", rows[ordinary])
+                            self.assertNotIn("scope", rows[ordinary])
+                            self.assertEqual(rows[ordinary]["result"], "passed")
 
     def test_regular_large_manifest_still_requires_selected_peer(self):
         with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as error:
