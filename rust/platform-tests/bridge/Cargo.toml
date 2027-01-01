@@ -11,11 +11,16 @@ publish = false
 [lib]
 path = "lib.rs"
 
+[dev-dependencies]
+anyhow = "1"
+getrandom = "0.4"
+
 [target.'cfg(windows)'.dev-dependencies]
 socket2 = { version = "0.6.7", features = ["all"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-rustix = { version = "1", features = ["fs", "net"] }
+rustix = { version = "1", features = ["event", "fs", "net"] }
 
 [[bin]]
 name = "bridge-pipe-fixture"

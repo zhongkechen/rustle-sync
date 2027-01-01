@@ -9,7 +9,7 @@ pub(crate) struct LocalHour {
 }
 
 impl LocalHour {
-    fn from_sunday(day: u16, hour: u16) -> Option<Self> {
+    pub(crate) fn from_sunday(day: u16, hour: u16) -> Option<Self> {
         if day > 6 || hour > 23 {
             return None;
         }

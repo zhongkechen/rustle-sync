@@ -3,11 +3,14 @@
 """Verified pieces retained independently of the peer that supplied them."""
 
 from contextlib import contextmanager
-import fcntl
 import os
 from pathlib import Path
 import stat
 from threading import Lock
+
+_POSIX_CACHE_AVAILABLE = os.name == "posix"
+if _POSIX_CACHE_AVAILABLE:
+    import fcntl
 
 from .codec import sha
 from .encrypted import (
@@ -64,6 +67,8 @@ class PieceCache:
     def __init__(self, root, entry, info, *, encrypted=None, hash_fn=sha, digest_size=20,
                  baseline=None, on_verified=None, store=None, folder=None, disk_path=None,
                  enc_key=None, legacy_placeholder=False):
+        if not _POSIX_CACHE_AVAILABLE:
+            raise NotImplementedError("Native piece-cache storage is not supported on this platform")
         main = entry[b"main"]
         validate_metadata(main, info, encrypted=encrypted, hash_fn=hash_fn, digest_size=digest_size)
         self.root = Path(root)

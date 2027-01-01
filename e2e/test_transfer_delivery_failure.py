@@ -54,7 +54,10 @@ class TransferDeliveryFailureTests(DaemonTestCase):
             "paths": [str(empty)], "ttl": 3600, "searchlan": False,
             "advertise_hosts": [f"{LOOPBACK}:{sender.peer_port}"],
         })
-        self.assertEqual((sent["files_count"], sent["size"]), (1, 0))
+        # The assisting sender only needs to supply a usable link. Check
+        # its advertised count and size through the target parser.
+        parsed = receiver.http("POST", "jobs/parse", {"link": sent["link"]})
+        self.assertEqual((parsed["files_count"], parsed["size"]), (1, 0))
         received = receiver.http("POST", "jobs/receive", {
             "link": sent["link"], "path": str(receiver.share), "searchlan": False,
         })

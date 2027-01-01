@@ -10,6 +10,12 @@ import sys
 from time import perf_counter
 
 
+# Only publish fixed prerequisite messages, never arbitrary skip diagnostics.
+UNREADABLE_SOURCE_PRECONDITION = (
+    "Mode-000 source is readable under the runner's credentials; use an unprivileged runner"
+)
+
+
 class CaseReport:
     def __init__(self, profile):
         self.profile = profile
@@ -46,8 +52,14 @@ class CaseReport:
         if row is not None:
             row["duration_seconds"] = round(elapsed, 3)
 
-    def require_pass(self):
-        return bool(self.cases) and all(row["result"] == "passed" for row in self.cases.values())
+    def require_pass(self, *, allow_inapplicable=False):
+        values = list(self.cases.values())
+        # Explicitly scoped host cases are reported, not silently passed.
+        # Ordinary skipped/failed cases still prevent a successful run.
+        if allow_inapplicable:
+            values = [row for row in values
+                      if not (row.get("platforms") and row["result"] == "not-applicable")]
+        return bool(values) and all(row["result"] == "passed" for row in values)
 
     def write(self, path):
         data = {"schema": 1, "profile": self.profile, "cases": list(self.cases.values())}
@@ -80,7 +92,10 @@ def result_type(base, report):
             super().addError(test, err)
 
         def addSkip(self, test, reason):
-            report.set_result(getattr(test, "test_case", test), "skipped")
+            case = getattr(test, "test_case", test)
+            report.set_result(case, "skipped")
+            if reason == UNREADABLE_SOURCE_PRECONDITION and id(case) in report.cases:
+                report.cases[id(case)]["precondition"] = UNREADABLE_SOURCE_PRECONDITION
             super().addSkip(test, reason)
 
         def addExpectedFailure(self, test, err):
@@ -121,7 +136,7 @@ def render_summary(report):
         seconds = row.get("duration_seconds")
         duration = f"{seconds:.3f} s" if seconds is not None else "—"
         values = (_cell(row["name"]), _cell(row["feature"]), duration, _cell(row["result"]),
-                  _cell(row.get("scope", "—")))
+                  _cell(row.get("precondition", row.get("scope", "—"))))
         lines.append("| " + " | ".join(values) + " |")
     return "\n".join(lines) + "\n"
 

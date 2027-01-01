@@ -34,15 +34,18 @@ mod links;
 mod local_clock;
 #[cfg(unix)]
 mod management_http;
+mod os_random;
 #[cfg(unix)]
 mod peer;
 mod process_bridge;
 #[cfg_attr(windows, allow(dead_code))] // Windows daemon integration remains gated.
 mod process_metrics;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, test)))]
 mod rate;
 #[cfg(unix)]
 mod relay;
+#[cfg(any(unix, all(windows, test)))]
+mod schedule;
 mod socket_wait;
 mod storage_lock;
 mod tcp_listener;
@@ -53,8 +56,10 @@ mod transfer;
 #[cfg(unix)]
 mod udp_limits;
 mod udp_listener;
-#[cfg(unix)]
+#[cfg_attr(windows, allow(dead_code))] // Transport foundation; daemon remains gated.
 mod utp;
+#[cfg(windows)]
+mod windows_adapters;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod windows_browse;

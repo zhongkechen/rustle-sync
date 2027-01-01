@@ -29,15 +29,7 @@ const MAX_SESSIONS: usize = 512;
 const MAX_SESSIONS_PER_IP: usize = 64;
 const DATAGRAM: &[u8] = b"RESSN\0";
 
-pub(crate) fn canonical_address(address: SocketAddr) -> SocketAddr {
-    match address {
-        SocketAddr::V6(mapped) => mapped
-            .ip()
-            .to_ipv4_mapped()
-            .map_or(address, |ip| SocketAddr::from((ip, mapped.port()))),
-        _ => address,
-    }
-}
+pub(crate) use crate::udp_listener::canonical_address;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]

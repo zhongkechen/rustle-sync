@@ -92,15 +92,7 @@ Rustle Sync、Resilio Sync 和 Syncthing 都可在对端之间同步文件，无
 
 - [本地开发与测试](docs/development.zh-CN.md)：开发环境、端到端测试和存储验证。
 - [贡献指南](CONTRIBUTING.zh-CN.md)：Rust 与 Python 的一致性要求、数据保护和验证方法。
-
-### 架构决策记录（ADR）
-
-- [ADR 0001](docs/adr/0001-local-storage-format.zh-CN.md)：Python 与 Rust 共用的本地存储格式 v1 草案。本地加密和密钥保护尚在规划中，当前数据卷和备份可能包含可直接读取的密钥。
-- [ADR 0004](docs/adr/0004-snapshot-replay-and-rollback-protection.zh-CN.md)：提议用签名快照的父节点和持久化检查点防止旧版本及删除记录被重放。
-- [ADR 0005](docs/adr/0005-post-quantum-advanced-sharing.zh-CN.md)：提议为高级共享引入后量子保护、独立的设备签名和可撤销授权，并提供从现有高级共享显式迁移的流程。
-- [ADR 0006](docs/adr/0006-web-ui-form-login.zh-CN.md)：提议为 Web UI 默认提供登录表单，保留可选的 HTTP Basic Auth 弹窗和现有管理 API 客户端的认证方式。
-- [ADR 0007](docs/adr/0007-dht-peer-discovery.zh-CN.md)：说明如何启用 DHT 发现、哪些信息会对外可见，以及如何排除其他发现途径来验证 DHT。
-- [ADR 0008](docs/adr/0008-quic-direct-transport.zh-CN.md)：提议增加可选的 QUIC 对端直连传输。
+- [架构决策记录（ADR）](docs/adr/README.zh-CN.md)：本地存储、传输协议、后量子共享、认证与节点发现等设计文档索引。
 
 ## 许可证
 

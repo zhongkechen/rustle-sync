@@ -207,13 +207,15 @@ def remove_entry(output, path, *, is_dir=False, is_symlink=False):
 
 def _exclusive_rename():
     """Return the platform's directory-relative no-replace rename, if present."""
+    # Windows has no POSIX process-wide libc handle. Allow pure wire/path
+    # helpers to import without loading a native filesystem implementation.
+    if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+        return None
     libc = ctypes.CDLL(None, use_errno=True)
     if sys.platform == "darwin":
         function, flag = getattr(libc, "renameatx_np", None), 0x00000004  # RENAME_EXCL
-    elif sys.platform.startswith("linux"):
-        function, flag = getattr(libc, "renameat2", None), 1  # RENAME_NOREPLACE
     else:
-        return None
+        function, flag = getattr(libc, "renameat2", None), 1  # RENAME_NOREPLACE
     if function is None:
         return None
     function.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
