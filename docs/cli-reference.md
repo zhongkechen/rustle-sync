@@ -5,7 +5,7 @@ English | [简体中文](cli-reference.zh-CN.md)
 Part of the [user manual](user-manual.md). The command shapes below are
 shared between the Rust and Python 0.6.1 executables. Rust also exposes a
 `help` subcommand at the top level and under `cli`; `--help` works in both.
-See [installation](user-manual.md#choose-an-installation), the
+See [installation](installation.md#choose-an-installation), the
 [configuration guide](configuration.md), the
 [startup configuration reference](configuration-reference.md) and
 [one-shot usage guide](../python/docs/cli.md) for practical context.

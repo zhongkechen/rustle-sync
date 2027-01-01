@@ -27,7 +27,7 @@ Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool.
 
 ## Quick Start
 
-New to Rustle Sync? Follow the [user manual](docs/user-manual.md) from installation to your first verified sync and production deployment.
+New to Rustle Sync? Start from the [user manual](docs/user-manual.md) to find the installation, configuration, and usage guides.
 
 Stable `v0.6.1` supports Linux (`x86_64` and `aarch64`) and macOS on Apple Silicon (`arm64`). Keep backups before syncing important data and use separate state volumes when testing different implementations.
 
@@ -82,7 +82,7 @@ Rustle Sync, Resilio Sync, and Syncthing all sync files between peers without re
 
 ### User guides
 
-- [User manual](docs/user-manual.md): step-by-step guide from installation to your first verified sync and production deployment.
+- [User manual](docs/user-manual.md): index of installation, configuration, usage, Hub, CLI, API, and security guides.
 - [Installation and deployment](docs/installation.md): standalone Linux binary, macOS app details, Homebrew, PyPI, crates.io, daemon mode, systemd, [Docker Compose](docs/installation.md#docker-compose), ports, backup, and troubleshooting.
 - [Configuration guide](docs/configuration.md): startup file locations, JSONC syntax, precedence, secrets, validation, and annotated examples.
 - [Startup configuration reference](docs/configuration-reference.md): per-key types, fresh-state defaults, aliases, and persisted settings.

@@ -27,7 +27,7 @@ Rustle Sync 是一个完全开源的点对点（P2P）文件同步工具。它�
 
 ## 快速开始
 
-首次使用 Rustle Sync？请从[用户手册](docs/user-manual.zh-CN.md)开始，完成安装、首次同步验证及长期部署。
+首次使用 Rustle Sync？请从[用户手册](docs/user-manual.zh-CN.md)查找安装、配置与使用指南。
 
 稳定版 `v0.6.1` 支持 Linux（`x86_64` 与 `aarch64`）及 Apple Silicon macOS（`arm64`）。同步重要数据前请先备份；在不同实现之间测试切换时请使用独立状态卷。
 
@@ -82,7 +82,7 @@ Rustle Sync、Resilio Sync 和 Syncthing 都可在对端之间同步文件，无
 
 ### 使用指南
 
-- [用户手册](docs/user-manual.zh-CN.md)：从安装到首次同步验证及长期部署的完整指引。
+- [用户手册](docs/user-manual.zh-CN.md)：安装、配置、日常使用、Hub、CLI、API 与安全文档的索引。
 - [安装与部署](docs/installation.zh-CN.md)：Linux 独立二进制、macOS 应用详情、Homebrew、PyPI、crates.io、守护进程模式、systemd、[Docker Compose](docs/installation.zh-CN.md#docker-compose)、端口、备份与排查。
 - [配置指南](docs/configuration.zh-CN.md)：启动文件位置、JSONC 语法、优先级、凭据、校验及带注释示例。
 - [启动配置参考](docs/configuration-reference.zh-CN.md)：各字段类型、全新状态默认值、别名及持久化设置。

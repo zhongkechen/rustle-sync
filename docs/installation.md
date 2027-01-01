@@ -8,6 +8,22 @@ Choose a published version from [GitHub Releases](https://github.com/zhongkechen
 
 > Stable `v0.6.1` supports Linux (`x86_64` and `aarch64`) and macOS on Apple Silicon (`arm64`). Keep backups before syncing important data and use separate state volumes when testing different implementations. Experimental features and prereleases do not establish stable compatibility guarantees.
 
+## Choose an installation
+
+Choose the same published version of Rustle Sync on each device. The Rust implementation is recommended for production; the Python implementation also provides a daemon, Web UI, Hub and one-shot CLI and is useful for scripting. They share the v1 SQLite baseline, but only switch a stopped node between implementations after [verifying both handoff directions](development.md#verify-local-storage) for the versions deployed. Never run two daemons on the same state volume.
+
+| Where you want to run it | Installation |
+| --- | --- |
+| Linux AMD64 or ARM64, without development tools | [Standalone Linux binary](#standalone-linux-binary) (recommended) |
+| Apple Silicon Mac desktop | [macOS app and bundled CLI](#macos-app-apple-silicon--m-series-only) |
+| Linux/macOS, using Python | [Python package (PyPI)](#python-package-pypi) |
+| Build your own native executable | [Rust package (crates.io)](#rust-package-cratesio) or [source checkout](development.md#set-up-a-checkout) |
+| Linux containers | [Container images](#container-images) and [Docker Compose](#docker-compose) |
+| Homebrew | [Homebrew](#homebrew-macos-and-linux): menu bar app cask for Apple Silicon and a standalone Rust CLI formula for macOS and Linux |
+| Windows | Native support is still [tracked separately](https://github.com/zhongkechen/rustle-sync/issues/109); not a supported deployment target yet |
+
+Verify downloaded archives against the supplied SHA-256 checksum and run `rustle-sync --version` to confirm your installation. If you installed the macOS app, you can open its Web UI from the menu bar, or invoke its bundled executable by absolute path. Keep prerelease/experimental deployments separate from valuable data until you've verified the workflows you need.
+
 ## Installation Channels
 
 ### Standalone Linux binary
@@ -290,7 +306,7 @@ Sync is not a backup: a deletion from an authorized writer can propagate. Keep i
 
 Before an upgrade, stop the daemon cleanly (the systemd service, app or container if used) and make a consistent backup of the configuration, private state directory and all managed files/replica metadata. Protect state copies like credentials. Install the matching version from your chosen channel and verify the executable version. Restart against the original state and mounted paths. Check device identity, share status, connections and file contents before trusting the new version with important data. To roll back, stop the new version and use the matching pre-upgrade backup rather than assuming an in-place downgrade is safe.
 
-Channel-specific upgrade commands are in [Homebrew](#homebrew-macos-and-linux) and [Docker Compose](#docker-compose). The [user manual](user-manual.md#back-up-and-upgrade-safely) repeats the same backup rules for day-to-day operators.
+Channel-specific upgrade commands are in [Homebrew](#homebrew-macos-and-linux) and [Docker Compose](#docker-compose).
 
 ## Troubleshooting
 

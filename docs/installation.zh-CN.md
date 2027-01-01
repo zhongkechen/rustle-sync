@@ -8,6 +8,22 @@
 
 > 稳定版 `v0.6.1` 支持 Linux（`x86_64` 与 `aarch64`）及 Apple Silicon macOS（`arm64`）。同步重要数据前请先备份；在不同实现之间测试切换时请使用独立状态卷。实验性功能和预发布版不代表稳定版本兼容承诺。
 
+## 选择安装方式
+
+各设备尽量选择同一个已发布版本。生产环境推荐 Rust 实现；Python 实现也提供守护进程、Web UI、Hub 和一次性 CLI，适合脚本调用。两端共用 v1 SQLite 基础格式，但将已停止的节点切换到另一实现之前，必须先对实际部署版本[验证双向切换](development.zh-CN.md#验证本地存储)。切勿让两个守护进程同时使用同一状态卷。
+
+| 运行环境 | 安装方式 |
+| --- | --- |
+| Linux AMD64 / ARM64，无需开发工具 | [Linux 独立二进制](#linux-独立二进制)（推荐） |
+| Apple Silicon Mac 桌面 | [macOS 应用及内置 CLI](#macos-应用仅支持-m-系列处理器) |
+| Linux/macOS，使用 Python | [Python 包（PyPI）](#python-包pypi) |
+| 自行编译原生程序 | [Rust 包（crates.io）](#rust-包cratesio) 或[源码构建](development.zh-CN.md#开发入口) |
+| Linux 容器 | [容器镜像](#容器镜像) 与 [Docker Compose](#docker-compose) |
+| Homebrew | [Homebrew](#homebrewmacos-与-linux)：适用于 Apple Silicon 的菜单栏应用 cask，以及适用于 macOS 和 Linux 的独立 Rust CLI formula |
+| Windows | 原生支持仍在[单独跟踪](https://github.com/zhongkechen/rustle-sync/issues/109)，目前尚非受支持的部署目标 |
+
+下载压缩包后先校验配套 SHA-256，再运行 `rustle-sync --version` 确认安装。若安装了 macOS 应用，可从菜单栏打开 Web UI，或用绝对路径调用内置程序。对于预发布版及实验功能，先用独立测试数据验证所需流程。
+
 ## 安装渠道
 
 ### Linux 独立二进制
@@ -290,7 +306,7 @@ rustle-sync serve --config /path/to/config.json --print-config
 
 升级前正常停止守护进程（如 systemd 服务、应用或容器），在停止期间制作配置文件、私有状态目录和全部受管理文件及副本元数据的一致备份。像保护凭据一样保护状态副本。通过所选渠道安装对应版本并校验程序版本，使用原状态与挂载路径重新启动。确认设备身份、共享状态、对端连接以及文件内容后，再用于重要数据。如需回滚，先停止新版本，使用升级前对应备份，而不是假定可直接降级。
 
-各渠道的升级命令见 [Homebrew](#homebrewmacos-与-linux) 和 [Docker Compose](#docker-compose)。[用户手册](user-manual.zh-CN.md#安全备份与升级)为日常运维重复了相同的备份规则。
+各渠道的升级命令见 [Homebrew](#homebrewmacos-与-linux) 和 [Docker Compose](#docker-compose)。
 
 ## 问题排查
 

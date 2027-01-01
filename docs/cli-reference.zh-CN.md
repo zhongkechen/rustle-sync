@@ -2,7 +2,7 @@
 
 [English](cli-reference.md) | 简体中文
 
-本文属于[用户手册](user-manual.zh-CN.md)。下列命令格式在 Rust 与 Python 0.6.1 程序中共用。Rust 还在顶层和 `cli` 下提供 `help` 子命令；`--help` 在两端均可用。具体场景参阅[安装](user-manual.zh-CN.md#选择安装方式)、[配置指南](configuration.zh-CN.md)、[启动配置参考](configuration-reference.zh-CN.md)和[一次性命令指南](../python/docs/cli.zh-CN.md)。
+本文属于[用户手册](user-manual.zh-CN.md)。下列命令格式在 Rust 与 Python 0.6.1 程序中共用。Rust 还在顶层和 `cli` 下提供 `help` 子命令；`--help` 在两端均可用。具体场景参阅[安装](installation.zh-CN.md#选择安装方式)、[配置指南](configuration.zh-CN.md)、[启动配置参考](configuration-reference.zh-CN.md)和[一次性命令指南](../python/docs/cli.zh-CN.md)。
 `cli` 下的选项应放在操作（如 `list`）之前，各操作选项放在相应操作之后。以下示例使用可丢弃测试数据和保留文档地址，而非真实生产数据。
 
 ```sh

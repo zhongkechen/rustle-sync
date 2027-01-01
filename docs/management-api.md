@@ -346,6 +346,6 @@ you care about. For parameters not tabulated here, see the
 Before reporting a problem, remove private paths, identities, IP addresses,
 passwords, API credentials, tokens and share keys/links from request or response
 examples. Do not attach actual state databases. Start from the
-[user manual](user-manual.md) to verify a disposable share first.
+[usage guide](rustle-sync-usage.md#verify-sync-with-two-local-nodes) to verify a disposable share first.
 
 [Back to the documentation index](../README.md#more-documentation)
