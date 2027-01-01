@@ -14,7 +14,7 @@
 | Apple Silicon Mac 桌面 | [macOS 应用及内置 CLI](../README.zh-CN.md#macos-应用仅支持-m-系列处理器) |
 | Linux/macOS，使用 Python | [Python 3.13+ / PyPI](../README.zh-CN.md#python-包pypi) |
 | 自行编译原生程序 | [crates.io](../README.zh-CN.md#rust-包cratesio) 或[源码构建](development.zh-CN.md#开发入口) |
-| Linux 容器 | [带版本标签的 GHCR 镜像](../README.zh-CN.md#dockerlinux-amd64--arm64) 与 [Docker Compose](docker-compose.zh-CN.md) |
+| Linux 容器 | [带版本标签的 GHCR 镜像](../README.zh-CN.md#dockerlinux-amd64--arm64) 与 [Docker Compose](rustle-sync-daemon.zh-CN.md#docker-compose) |
 | Homebrew | [项目 tap](https://github.com/zhongkechen/homebrew-tap) 提供稳定版，包括适用于 Apple Silicon 的菜单栏应用 cask，以及适用于 macOS 和 Linux 的独立 Rust CLI formula。 |
 | Windows | 原生支持仍在[单独跟踪](https://github.com/zhongkechen/rustle-sync/issues/109)，目前尚非受支持的部署目标 |
 
@@ -58,7 +58,7 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 ## 部署与配置
 
 - [守护进程与 systemd](rustle-sync-daemon.zh-CN.md#linux-独立二进制与-systemd)：使用专用非 root 服务账户与私有持久状态目录。
-- [容器部署](docker-compose.zh-CN.md)：持久化 `/data`，只读挂载配置，仅授予 UID 10001 对所需共享目录的权限，并把管理端口保持在宿主机回环地址。较短的 `docker run` 写法见 [README 快速开始](../README.zh-CN.md#dockerlinux-amd64--arm64)。
+- [容器部署](rustle-sync-daemon.zh-CN.md#docker-compose)：持久化 `/data`，只读挂载配置，仅授予 UID 10001 对所需共享目录的权限，并把管理端口保持在宿主机回环地址。较短的 `docker run` 写法见 [README 快速开始](../README.zh-CN.md#dockerlinux-amd64--arm64)。
 - [启动 JSON 与校验](rustle-sync-daemon.zh-CN.md#启动配置)：用 `serve --dump-sample-config` 生成带注释的模板，用 `serve --config config.json --print-config` 校验；不要记录包含凭据的输出。显式启动命令行选项覆盖 JSON，已经持久保存的共享设置通过 Web UI 或 API 管理。
 - [启动配置完整字段参考](configuration-reference.zh-CN.md)：类型、全新状态默认值、启动与持久化设置、别名及安全说明。
 - [远程管理及对端发现](rustle-sync-daemon.zh-CN.md#选择对端连接方式)：管理界面保持回环监听并通过 SSH 隧道访问，或显式配置认证及 TLS。保护状态和配置，限制 `directory_root` 到服务应管理的目录。

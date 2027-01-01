@@ -23,7 +23,6 @@ ROUTING = {".github/ci/macos_runner.py"}
 DMG = RUST | RESOURCES | {"LICENSE", "packaging/macos/**", ".github/ci/prepare_macos_rust.sh"}
 CONTAINER = RESOURCES | {
     ".dockerignore", "packaging/containers/smoke.sh",
-    "compose.yaml", "compose.hub.yaml", "packaging/compose/**",
     ".github/actions/build-container/**", ".github/actions/publish-container/**",
 }
 

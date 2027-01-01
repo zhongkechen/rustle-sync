@@ -43,6 +43,85 @@ routes are limited per IP, so clients behind the same NAT share those limits.
 
 `--public-host` changes the host advertised in `/sync.conf`, not the bind address or port. Without it, a wildcard IPv4 listener is advertised as `127.0.0.1`. If using NAT or container port forwarding, make the advertised service ports reachable from peers; publishing HTTP through a reverse proxy does not expose the Tracker or Relay ports. Use `--public-host6` if peers also need an advertised IPv6 address. `--refresh` controls endpoint refresh (default 3600 seconds); `--peer-ttl` controls how long Tracker registrations last (default 600 seconds).
 
+## Docker Compose
+
+Save the following as `compose.yaml` in a dedicated Hub directory. It uses the same Rust `v0.6.1` image as the [daemon Compose example](rustle-sync-daemon.md#docker-compose). Daemon shares leave Tracker and Relay off until you enable them. `rustle-sync hub` starts Tracker on TCP/UDP `3000` and Relay on TCP `3001` unless you pass `--no-tracker` or `--no-relay`. This example starts with those listeners off and publishes only HTTP `8080` on host loopback.
+
+```yaml
+name: rustle-sync-hub
+
+services:
+  hub:
+    image: ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1
+    container_name: rustle-sync-hub
+    restart: unless-stopped
+    user: "10001:10001"
+    command:
+      - hub
+      - --no-tracker
+      - --no-relay
+      - --conf
+      - 0.0.0.0:8080
+    ports:
+      - "127.0.0.1:8080:8080"
+```
+
+```sh
+docker compose up -d
+curl -fsS http://127.0.0.1:8080/sync.conf
+curl -fsS http://127.0.0.1:8080/link -o /dev/null
+```
+
+With Tracker and Relay disabled, `/sync.conf` returns empty `trackers` and `relays` lists. To let peers discover each other or relay, use this service definition instead:
+
+```yaml
+name: rustle-sync-hub
+
+services:
+  hub:
+    image: ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1
+    container_name: rustle-sync-hub
+    restart: unless-stopped
+    user: "10001:10001"
+    command:
+      - hub
+      - --tracker
+      - 0.0.0.0:3000
+      - --relay
+      - 0.0.0.0:3001
+      - --conf
+      - 0.0.0.0:8080
+      - --public-host
+      - hub.example.com
+    ports:
+      - "3000:3000/tcp"
+      - "3000:3000/udp"
+      - "3001:3001/tcp"
+      - "127.0.0.1:8080:8080"
+```
+
+Replace `hub.example.com` with a name every peer can resolve. Then enable Tracker and Relay on each share that should use them. Optional DHT bootstrap needs `--dht 0.0.0.0:6881` and published UDP `6881`. Keep Hub HTTP on loopback and terminate TLS on a reverse proxy; the Hub does not terminate TLS. Publishing HTTP through a proxy does not expose Tracker or Relay.
+
+```caddy
+hub.example.com {
+  reverse_proxy 127.0.0.1:8080
+}
+```
+
+```nginx
+server {
+  listen 443 ssl;
+  server_name hub.example.com;
+  # ssl_certificate and ssl_certificate_key belong here.
+  location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+  }
+}
+```
+
+If other hosts must fetch `/sync.conf` without a proxy, publish `8080:8080` instead of the loopback mapping and restrict that port to your peers. Upgrade by stopping the stack, changing the image tag, then pulling and starting again. Use `docker compose logs -f hub` for logs.
+
 ## Connect daemons to the Hub
 
 Fetch `/sync.conf` from a **different** host and check that the addresses it returns are reachable from there. Merge the following into each daemon's existing JSON and restart it with `rustle-sync serve --config /path/to/config.json`. These example values use the HTTP listener on a trusted network:
@@ -86,6 +165,6 @@ For JSON startup configuration, set `"link_url": "https://links.example.com/shar
 
 Link data belongs after `#` so it stays in the browser, not in HTTP requests. The landing page has no database, uploads, or third-party assets. Keep the complete URL private like a key. Neither client needs to fetch the landing page to join; file bytes still travel through the normal peer connection or relay. Configure discovery or supply a reachable peer address if the peers are not on the same LAN.
 
-See the [threat model](threat-model.md) for what a Hub operator can observe and for deployment limits. For a Compose example that starts with Tracker and Relay disabled, see [Docker Compose](docker-compose.md#self-hosted-hub).
+See the [threat model](threat-model.md) for what a Hub operator can observe and for deployment limits.
 
 [Back to the documentation index](../README.md#more-documentation)

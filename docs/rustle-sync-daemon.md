@@ -18,6 +18,53 @@ Download the x86_64 or aarch64 `.tar.gz` and matching `.sha256` from [GitHub Rel
 
 For long-running service deployment, the archive includes a [reference unit](../packaging/linux/rustle-sync.service). Install the verified executable at `/usr/local/bin/rustle-sync`, create the dedicated non-root user/group `rustle-sync`, and create `/etc/rustle-sync/config.json` readable by that account only and administrators (e.g. mode 0640). Use a writable dedicated `directory_root` such as `/srv/rustle-sync` outside home directories and grant only necessary access. The unit uses `StateDirectory=rustle-sync` and loopback management; configure the sync listener for remote peers if needed. Review and install the example at `/etc/systemd/system/rustle-sync.service`, then as administrator run `systemctl daemon-reload` and `systemctl enable --now rustle-sync.service`. Use `journalctl -u rustle-sync.service` for logs. See the [package instructions](../packaging/linux/README.md) for details.
 
+## Docker Compose
+
+Save the following as `compose.yaml` in a dedicated deployment directory. It uses the published Rust `v0.6.1` image. Do not use `v0.6.0`: that tag's Linux `arm64` Rust image was published incorrectly. The image already runs as UID/GID `10001`, stores state in `/data`, and starts `serve --config /config/rustle-sync.json --storage /data --listen 0.0.0.0:36481 --http 0.0.0.0:8888`. Management listens on all interfaces inside the container so Docker can publish it; keep the host publish on loopback. Binding management to a non-loopback address requires credentials. The image defines no `HEALTHCHECK` and ships no HTTP client such as `curl`.
+
+```yaml
+name: rustle-sync
+
+services:
+  daemon:
+    image: ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1
+    container_name: rustle-sync
+    restart: unless-stopped
+    user: "10001:10001"
+    ports:
+      - "127.0.0.1:8888:8888"
+      - "36481:36481/tcp"
+      - "36481:36481/udp"
+    volumes:
+      - rustle-sync-data:/data
+      - ./rustle-config/rustle-sync.json:/config/rustle-sync.json:ro
+      - ./shares:/shares
+
+volumes:
+  rustle-sync-data:
+```
+
+Create the config file and share directory before the first start. UID `10001` must be able to read the config and write `shares/`. A missing config path becomes a directory mount and the daemon cannot start.
+
+```sh
+install -d -m 700 rustle-config
+install -d shares
+password=$(openssl rand -hex 24)
+printf '{"directory_root":"/shares","webui":{"login":"admin","password":"%s"}}\n' "$password" \
+  > rustle-config/rustle-sync.json
+chmod 0644 rustle-config/rustle-sync.json
+sudo chown 10001:10001 shares
+docker compose up -d
+```
+
+Open <http://127.0.0.1:8888/gui/> and sign in with username `admin` and the generated password. Port `8888` is management; port `36481` is peer sync. In the Web UI, add shares with the **container** path, for example `/shares/photos`. To use the Python image, change the image to `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` and keep a separate state volume. For remote management, keep the loopback publish and use `ssh -N -L 8888:127.0.0.1:8888 user@node.example.com`.
+
+A new named volume inherits `/data` ownership from the image. If you bind-mount a host state directory instead, run `sudo chown -R 10001:10001` on that directory. The daemon also binds UDP `3838` for LAN discovery. Docker bridge networking does not reliably forward those LAN packets; use a known sync address, a [self-hosted Hub](rustle-sync-hub.md), or host networking. Host networking disables Compose port publishing, so override the command to `--http 127.0.0.1:8888` if you use it.
+
+View logs with `docker compose logs -f daemon`. Add `--verbose` to the service command when diagnosing connections. To upgrade, stop the stack, back up the config, state volume and shares, change the image tag, then `docker compose pull` and `docker compose up -d`. Do not assume an in-place downgrade is safe. Stop the daemon before copying `/data`; the default volume name is `rustle-sync_rustle-sync-data`. State copies can contain readable keys; see the [threat model](threat-model.md).
+
+If the UI does not load, confirm `docker compose ps` shows `8888` on `127.0.0.1` and that you are not using `8888` as a peer port. If peers stay offline, check TCP/UDP `36481`, known hosts, and NAT. If a share reports a missing mount, restore the original bind mount. Permission errors usually mean a host directory is still owned by your login account. See [create or join a share](rustle-sync-usage.md#create-or-join-a-share).
+
 ## Startup configuration
 
 See the [configuration reference](configuration-reference.md) for all startup fields, types, fresh-state defaults, and persisted settings.
@@ -103,7 +150,7 @@ This is a JSON fragment to merge into the preceding config. Startup shares can e
 
 ## Next steps
 
-Once the node is running, follow the [usage guide](rustle-sync-usage.md) to create a share, join with a key, and verify sync on two nodes. For a Compose deployment of the published container images, see [Docker Compose](docker-compose.md). For self-hosted discovery, relay, and link pages, see the separate [Hub guide](rustle-sync-hub.md). For assets, trust boundaries, and hardening, see the [threat model](threat-model.md).
+Once the node is running, follow the [usage guide](rustle-sync-usage.md) to create a share, join with a key, and verify sync on two nodes. For self-hosted discovery, relay, and link pages, see the separate [Hub guide](rustle-sync-hub.md). For assets, trust boundaries, and hardening, see the [threat model](threat-model.md).
 
 [Back to the documentation index](../README.md#more-documentation)
 
