@@ -136,7 +136,7 @@ These are Rustle management responses; exact original-client success payloads an
 
 ## Use the management API
 
-See the [API reference](management-api.md) for management routes, authentication, response conventions, a read-only automation example, and the Python Client API.
+See the [management HTTP API reference](management-api.md) for routes, authentication, response conventions and a read-only automation example.
 
 Creating a folder or generating a new key without choosing a format defaults to D/E/F. Use `version: 2` for A/B or `version: 4` for G/H. Joining with an existing key or link keeps its format. One-time file transfers still default to v4. `POST /api/v2/folders` rejects `"master": true` and supplied M keys with HTTP 400; create or join a linked-device identity with `POST /api/v2/master`.
 

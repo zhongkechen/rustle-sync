@@ -20,7 +20,8 @@
 
 - [CLI 命令参考](cli-reference.zh-CN.md)：共用的 `serve`、`hub` 和一次性命令参数。
 - [命令行用法](../python/docs/cli.zh-CN.md)：一次性列举、拉取、续传、发布、删除、离线恢复与迁移。
-- [API 参考](management-api.zh-CN.md)：管理 HTTP API 以及 Python Client API。
+- [管理 HTTP API 参考](management-api.zh-CN.md)：认证、REST 状态查询、配置、共享及传输自动化。
+- [Python API](../python/docs/python-api.zh-CN.md)：在 Python 程序中使用 Rustle Sync。
 
 ## 安全
 
