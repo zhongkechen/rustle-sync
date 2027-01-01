@@ -615,22 +615,27 @@ class SelectiveReconcileTests(unittest.TestCase):
             # A second peer cannot borrow the original peer's checkpoint.
             self.assertEqual(round_trip(b"Q" * 20), [(b"get_have_pieces", bytes(20))])
             self.assertEqual(owner.peer_bitlist(REMOTE_PEER, full.root)[0], receiver.tree().availability()[0])
-            # A hash-only reply from a new peer must fall back to an
-            # authenticated manifest rather than borrow another peer's bits.
+            # A hash-only reply from a new peer cannot borrow another peer's
+            # bits. With no local demand the same signed root stays idle.
             self.assertEqual(round_trip(b"R" * 20, omit_bitlist=True),
-                             [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+                             [(b"get_have_pieces", bytes(20))])
             self.assertFalse((destination / "live.txt").exists())
-            # Hash-only responses from this peer may settle a verified
-            # fallback, but cannot manufacture or borrow compact counts.
+            omitted_hash, _ = owner.tree().availability()
+            # Hash-only responses from this peer reuse the observed digest
+            # and cannot manufacture or borrow compact counts.
             for _ in range(4):
                 self.assertEqual(round_trip(b"R" * 20, omit_bitlist=True),
-                                 [(b"get_have_pieces", bytes(20))])
+                                 [(b"get_have_pieces", omitted_hash)])
             self.assertIsNone(receiver.peer_bitlist(b"R" * 20, full.root))
-            for uploader in (Mock(limit=0), None):
-                self.assertEqual(round_trip(b"R" * 20, omit_bitlist=True, uploader=uploader),
-                                 [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
-                self.assertEqual(round_trip(b"R" * 20, omit_bitlist=True, uploader=uploader),
-                                 [(b"get_have_pieces", bytes(20))])
+            paused_omitted, _ = owner.tree(allow_upload=False).availability()
+            self.assertEqual(round_trip(b"R" * 20, omit_bitlist=True, uploader=Mock(limit=0)),
+                             [(b"get_have_pieces", omitted_hash)])
+            self.assertEqual(round_trip(b"R" * 20, omit_bitlist=True, uploader=Mock(limit=0)),
+                             [(b"get_have_pieces", paused_omitted)])
+            self.assertEqual(round_trip(b"R" * 20, omit_bitlist=True),
+                             [(b"get_have_pieces", paused_omitted)])
+            self.assertEqual(round_trip(b"R" * 20, omit_bitlist=True),
+                             [(b"get_have_pieces", omitted_hash)])
 
             # Changing peer availability without changing the root invalidates
             # the settled checkpoint. The next request carries the new hash.
@@ -644,8 +649,10 @@ class SelectiveReconcileTests(unittest.TestCase):
             # Selection changes demand, even though neither the root nor the
             # peer's availability hash changes. The transfer must still run.
             receiver.configure(replace(receiver.config, selected=("live.txt",)))
+            # Local demand without a usable cached bitlist still falls back
+            # to an authenticated manifest rather than inventing counts.
             self.assertEqual(round_trip(b"R" * 20, omit_bitlist=True),
-                             [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+                             [(b"get_have_pieces", omitted_hash), (b"get_files", None)])
             self.assertEqual((destination / "live.txt").read_bytes(), data)
             self.assertEqual(round_trip(), [(b"get_have_pieces", remote_hash)])
 
@@ -679,6 +686,100 @@ class SelectiveReconcileTests(unittest.TestCase):
             self.assertEqual([kind for kind, _ in requests], [b"get_have_pieces"])
             self.assertEqual((destination / "compat.txt").read_bytes(), b"fallback")
             self.assertEqual((destination / "new.txt").read_bytes(), b"new signed manifest")
+
+    def test_same_root_flagged_availability_does_not_refetch_manifest(self):
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            work = Path(temp).resolve()
+            owner_key = StandardKey.generate(version=2)
+            read_key = StandardKey(owner_key.read_key)
+
+            def make(name, key, peer_id, selective=False):
+                root = work / name
+                root.mkdir()
+                store = Store(work / (name + "-state"))
+                stack.callback(store.close)
+                config = FolderConfig("1", key.key.decode(), name, str(root), selective=selective)
+                store.put_folder(config)
+                return root, Folder(config, store, peer_id, key=key)
+
+            source, owner = make("source", owner_key, PEER)
+            destination, receiver = make("destination", read_key, REMOTE_PEER, selective=True)
+            (source / "dir").mkdir()
+            (source / "dir" / "empty.txt").write_bytes(b"")
+            (source / "live.txt").write_bytes(b"kept unselected")
+            owner.scan()
+            full = owner.tree()
+
+            def mutate(bits):
+                bits = bytearray(bits)
+                offset = 0
+                while offset < len(bits):
+                    base = bits[offset] & 0x0F
+                    bits[offset] |= 0x70
+                    offset += 9 if base == 4 else 1
+                return bytes(bits)
+
+            def round_trip(*, flagged=False):
+                requests = []
+
+                class ObservedSession(PeerSession):
+                    def state(self, channel_id, channel, message, record_size):
+                        kind = message.get(b"m")
+                        if kind in (b"get_files", b"get_have_pieces"):
+                            requests.append(kind)
+                        if kind == b"get_have_pieces" and flagged:
+                            availability, bits = (channel.tree or self.tree).availability()
+                            previous = message.get(b"prev_hash", bytes(20))
+                            bits = mutate(bits) if bits else bits
+                            digest = self.folder.key.hash_fn(channel.tree.root + bits) if bits else availability
+                            response = {b"m": b"have_pieces", b"hash": digest, b"prev_hash": previous}
+                            if bits and digest != previous:
+                                response[b"bitlist"] = bits
+                            self.tunnel.message(channel_id, response)
+                            return
+                        return super().state(channel_id, channel, message, record_size)
+
+                client, server = socket.socketpair()
+
+                def respond():
+                    with server:
+                        tunnel = Tunnel.accept(SocketWire(server, timeout=5),
+                                               lambda _: owner_key, PEER)
+                        with ObservedSession(tunnel, owner, b"source", incoming=True) as session:
+                            try:
+                                while True:
+                                    session.receive()
+                            except EOFError:
+                                pass
+
+                receiver.scan()
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    done = executor.submit(respond)
+                    try:
+                        with client:
+                            tunnel = Tunnel(SocketWire(client, timeout=5), IPv4Address("127.0.0.1"),
+                                            38380, read_key, peer_id=REMOTE_PEER, verbose=False)
+                            with PeerSession(tunnel, receiver, b"destination", incoming=False) as session:
+                                reconcile(session)
+                    finally:
+                        done.result(timeout=5)
+                return requests
+
+            self.assertEqual(round_trip(), [b"get_files"])
+            self.assertEqual(receiver.tree().root, full.root)
+            self.assertNotEqual(receiver.tree().availability()[0], full.availability()[0])
+            for _ in range(5):
+                self.assertEqual(round_trip(flagged=True), [b"get_have_pieces"])
+            self.assertFalse((destination / "live.txt").exists())
+
+    def test_availability_encoder_prefers_unselected_over_complete(self):
+        entries = {
+            (b"empty.txt",): {b"main": {b"state": 1, b"type": 1, b"npieces": 0}, b"have": 0},
+            (b"kept.bin",): {b"main": {b"state": 1, b"type": 1, b"npieces": 2}, b"have": 2},
+            (b"gone.txt",): {b"main": {b"state": 2, b"type": 1, b"npieces": 1}, b"have": 0},
+        }
+        tree = Tree(entries, unselected=((b"empty.txt",), (b"kept.bin",)))
+        self.assertEqual(tree.availability()[1], b"\x08\x02\x08")
 
 
 class ClientTests(unittest.TestCase):

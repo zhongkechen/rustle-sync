@@ -669,27 +669,30 @@ impl Tree {
         let mut bits = Vec::with_capacity(self.entries.len());
         for (path, entry) in &self.entries {
             let main = entry.field("main")?;
-            let count = entry.number_or("have", 0)?;
-            let complete = main.num("state")? == 1 && count == main.number_or("npieces", 0)?;
-            if let Some(have) = self.partials.get(path).filter(|_| !complete && count > 0) {
-                let mut bitmap = vec![0; 4 * have.len().div_ceil(32)];
-                for (index, &present) in have.iter().enumerate() {
+            let have = entry.number_or("have", 0)?;
+            let pieces = main.number_or("npieces", 0)?;
+            let live = main.num("state")? == 1;
+            let complete = live && have == pieces;
+            // Not-selected content is advertised as unavailable even when
+            // local pieces are complete, empty, or partial.
+            if live && self.unselected.contains(path) {
+                bits.push(8);
+            } else if complete {
+                bits.push(1);
+            } else if have == 0 {
+                bits.push(2);
+            } else if let Some(partial) = self.partials.get(path).filter(|_| live && have > 0) {
+                let mut bitmap = vec![0; 4 * partial.len().div_ceil(32)];
+                for (index, &present) in partial.iter().enumerate() {
                     if present {
                         bitmap[index / 8] |= 1 << (index % 8);
                     }
                 }
                 bits.push(4);
-                bits.extend(u32::try_from(count)?.to_le_bytes());
+                bits.extend(u32::try_from(have)?.to_le_bytes());
                 bits.extend(&key.hash(&bitmap)[..4]);
             } else {
-                // The v4 unselected state is independent of the signed main.
-                bits.push(if complete {
-                    1
-                } else if self.unselected.contains(path) {
-                    8
-                } else {
-                    2
-                });
+                bits.push(2);
             }
         }
         let digest = if bits.is_empty() {
@@ -1859,7 +1862,6 @@ impl Folder {
                 }
                 if logical.num("state")? == 1
                     && matches!(logical.num("type")?, 1 | 5)
-                    && logical.number_or("npieces", 0)? > 0
                     && !Self::wanted_with_selection(&index, &disk_path, preferences.selective)
                 {
                     unselected.insert(path.clone());
@@ -4200,6 +4202,37 @@ mod version_order_tests {
         assert!(folder.selective_idle(&tree)?);
         folder.index.lock().unwrap().selected.insert(live);
         assert!(!folder.selective_idle(&tree)?);
+        Ok(())
+    }
+
+    #[test]
+    fn availability_encoder_prefers_unselected_over_complete() -> Result<()> {
+        let owner = ShareKey::generate(Some(2), None)?;
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            vec![b"empty.txt".to_vec()],
+            dict([(
+                "main",
+                dict([("state", int(1)), ("type", int(1)), ("npieces", int(0))]),
+            )]),
+        );
+        entries.insert(
+            vec![b"gone.txt".to_vec()],
+            dict([(
+                "main",
+                dict([("state", int(2)), ("type", int(1)), ("npieces", int(1))]),
+            )]),
+        );
+        let mut kept = dict([(
+            "main",
+            dict([("state", int(1)), ("type", int(1)), ("npieces", int(2))]),
+        )]);
+        kept.put("have", int(2));
+        entries.insert(vec![b"kept.bin".to_vec()], kept);
+        let mut tree = Tree::new(entries, &owner)?;
+        tree.unselected.insert(vec![b"empty.txt".to_vec()]);
+        tree.unselected.insert(vec![b"kept.bin".to_vec()]);
+        assert_eq!(tree.availability(&owner)?.1, &[8, 2, 8]);
         Ok(())
     }
 
