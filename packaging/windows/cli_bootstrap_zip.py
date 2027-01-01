@@ -155,6 +155,17 @@ def verify_archive(path, binary, license_bytes, version):
     return extracted
 
 
+def windows_runtime_environment(environ):
+    # Windows environment names are case-insensitive; CPython normalizes
+    # os.environ keys to uppercase, but an ordinary dict is case-sensitive.
+    env = {name.upper(): value for name, value in environ.items()}
+    system_root = Path(env["SYSTEMROOT"])
+    env["PATH"] = os.pathsep.join((str(system_root / "System32"), str(system_root)))
+    env.pop("OPENSSL_CONF", None)
+    env.pop("OPENSSL_MODULES", None)
+    return env
+
+
 def check_executable(binary, version):
     """Use the real Windows executable and reject an actual runtime-enabled binary."""
     with TemporaryDirectory(prefix="rustle-zip-check-") as temp:
@@ -164,10 +175,7 @@ def check_executable(binary, version):
 
         env = os.environ.copy()
         if os.name == "nt":
-            system_root = Path(env["SystemRoot"])
-            env["PATH"] = os.pathsep.join((str(system_root / "System32"), str(system_root)))
-            env.pop("OPENSSL_CONF", None)
-            env.pop("OPENSSL_MODULES", None)
+            env = windows_runtime_environment(env)
 
         def run(*args):
             return subprocess.run(

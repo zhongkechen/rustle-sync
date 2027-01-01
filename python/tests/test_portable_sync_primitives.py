@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from rustle_sync import pieces, posix_acl
+from rustle_sync import filesystem, pieces, posix_acl
 from rustle_sync.codec import sha
 from rustle_sync.protocol import StandardKey
 from rustle_sync.tree import Tree
@@ -52,8 +52,15 @@ class PortableSyncPrimitivesTests(unittest.TestCase):
                 posix_acl.apply_owner(-1, (7, 9))
             self.assertEqual(list(Path(work).iterdir()), [])
 
+    def test_exclusive_rename_does_not_load_libc_on_windows(self):
+        with patch.object(filesystem.sys, "platform", "win32"), \
+                patch.object(filesystem.ctypes, "CDLL", side_effect=AssertionError("libc loaded")) as cdll:
+            self.assertIsNone(filesystem._exclusive_rename())
+            cdll.assert_not_called()
+
     def test_native_windows_does_not_import_unix_only_modules(self):
         if os.name == "nt":
+            self.assertIsNone(filesystem._EXCLUSIVE_RENAME)
             self.assertFalse(pieces._POSIX_CACHE_AVAILABLE)
             self.assertFalse(posix_acl._POSIX_ACL_AVAILABLE)
             self.assertNotIn("fcntl", vars(pieces))
