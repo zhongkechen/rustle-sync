@@ -52,8 +52,14 @@ class CaseReport:
         if row is not None:
             row["duration_seconds"] = round(elapsed, 3)
 
-    def require_pass(self):
-        return bool(self.cases) and all(row["result"] == "passed" for row in self.cases.values())
+    def require_pass(self, *, allow_inapplicable=False):
+        values = list(self.cases.values())
+        # Explicitly scoped host cases are reported, not silently passed.
+        # Ordinary skipped/failed cases still prevent a successful run.
+        if allow_inapplicable:
+            values = [row for row in values
+                      if not (row.get("platforms") and row["result"] == "not-applicable")]
+        return bool(values) and all(row["result"] == "passed" for row in values)
 
     def write(self, path):
         data = {"schema": 1, "profile": self.profile, "cases": list(self.cases.values())}

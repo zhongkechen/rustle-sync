@@ -480,6 +480,18 @@ directions once both native runtimes are available; same-backend Windows
 E2E runs are not required. Native module tests remain independent. Tests that exercise only the target, such as invalid volume
 rejection, have the same assertion regardless of peer.
 
+The two `test_non_utf8_filename_*` cases require a Linux filesystem that
+preserves arbitrary invalid UTF-8 basename bytes. They run the selected target
+as sender and receiver separately, verify exact filesystem names and contents,
+then verify that deleting one invalid name does not affect the other or the
+literal Unicode replacement-character name. A Linux filesystem that cannot
+represent the fixture fails; there is no substituted UTF-8 pass. On other host
+platforms these two cases are listed and reported as `not-applicable`, never
+passed. Full profile/feature runs still require every applicable case to pass.
+Explicit `--case` selections containing a non-applicable case return nonzero.
+The four public Linux target/peer pairings exercise real daemon transfers;
+this does not establish third-party raw-filename support.
+
 The native Windows E2E foundation checks actual kernel port leases across
 independent test processes (including process failure), detects configured
 IPv4/IPv6 TCP/UDP dynamic port ranges without changing the host, and discovers

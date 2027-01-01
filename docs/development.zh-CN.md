@@ -365,6 +365,8 @@ python e2e/windows_mixed_run.py --rust-exe "C:\fixture\Rustle Rust\rustle-sync.e
 
 用例只按指定的档位、功能和名称筛选，不能因选择某个端点命令而被移除。不要用 `supported_peers` 或实现名称隐藏失败。只需要 target 的用例可以不启动 peer。已选用例需要的操作如果不受支持，该用例须失败并保留在报告中。
 
+两个 `test_non_utf8_filename_*` 用例要求能够保留任意非法 UTF-8 文件名原始字节的 Linux 文件系统。分别将所选被测端作为发送方和接收方，检查实际文件系统上的文件名及内容的精确字节，并验证删除一个非法名称时不会影响另一个非法名称或包含 Unicode 替换字符的真实名称。若 Linux 文件系统无法表示测试样本，则用例失败，不用 UTF-8 替代样本算作通过。其他宿主平台上仍列出这两个用例并报告为 `not-applicable`（不适用），不算通过。完整档位/功能执行仍要求所有适用用例通过；显式 `--case` 选择包含不适用用例时返回非零退出码。四种公开 Linux target/peer 组合均使用真实后台进程传输，不代表已验证第三方客户端支持原始字节文件名。
+
 按节点角色选择命令。命令行用例用 `--target-adapter` 执行 CLI，用 `--peer-adapter` 启动服务端。关联设备和密文副本的重启用例用 `--target-adapter` 启动需要重启的节点，所有者和额外的只读节点都用 `--peer-adapter`。局域网和 TCP Tracker 发现用例以 `--peer-adapter` 发送、`--target-adapter` 接收。REST 和旧版 API 文件传输用例以 `--target-adapter` 发送、`--peer-adapter` 接收。
 
 在 Linux 上，`test_lan_discovery_syncs_without_known_hosts` 使用 IPv4 广播（模式 2），`test_ipv4_multicast_lan_discovery_syncs_without_known_hosts` 使用 IPv4 组播（模式 1）。macOS 上原有 LAN 用例仍使用组播。两个用例均使用全新只读共享、IPv4 回环绑定和双方协商的 LAN 端口，不使用已知对端、DHT、Tracker 或 Relay。
