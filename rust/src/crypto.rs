@@ -7,9 +7,10 @@ use aes::Aes128;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use sha1::{Digest, Sha1};
-use sha2::{Digest as DigestV10, Sha256};
-use sha3::Keccak256;
+// SHA-1 and SHA-256 use digest 0.11; Keccak still uses digest 0.10.
+use sha1::{Digest as DigestV11, Sha1};
+use sha2::Sha256;
+use sha3::{Digest as DigestV10, Keccak256};
 
 use crate::bencode::{bytes, decode, dict, encode, int, Value};
 
@@ -266,7 +267,7 @@ pub(crate) fn ciphertext_stream_path(path: &RelativePath) -> RelativePath {
     vec![
         b".sync".to_vec(),
         b"EncryptedStreams".to_vec(),
-        hex::encode(<Sha256 as DigestV10>::digest(encode(&path_value(path)))).into_bytes(),
+        hex::encode(<Sha256 as DigestV11>::digest(encode(&path_value(path)))).into_bytes(),
     ]
 }
 
