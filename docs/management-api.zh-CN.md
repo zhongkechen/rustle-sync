@@ -1,17 +1,32 @@
-# 管理 HTTP API 参考
+# API 参考
 
 [English](management-api.md) | 简体中文
 
-本页属于[用户手册](user-manual.zh-CN.md)，介绍**正在运行的守护进程**的管理接口，
-不是对端传输协议，也不是 Python [单次操作 Client API](../python/docs/python-api.zh-CN.md)。
-两个实现使用同一个管理接口。请查阅所部署版本的文档；这里整理了支持的方法和常用字段，
-不保证所有响应字段或旧版动作均与其他 Sync 产品完全兼容。
+本页属于[用户手册](user-manual.zh-CN.md)，介绍两种以程序方式自动化 Rustle Sync 的途径：
+**正在运行的守护进程**的管理 HTTP API，以及用于单次对端操作的 Python [Client API](#python-api)。
+二者都不是对端传输协议。请查阅所部署版本的文档。
 
-## 连接与认证
+## 选择自动化接口
+
+| 接口 | 适用场景 | 认证信息 |
+| --- | --- | --- |
+| [管理 HTTP API](#管理-http-api) | 需要查看或修改正在运行的节点：状态、设置、共享、任务和诊断。Rust 与 Python 守护进程使用同一套 REST 接口。 | 该守护进程的管理认证（`webui.login` / 密码、`webui.api_key`，或 REST 令牌）。 |
+| [Python API](#python-api) | Python 程序需要针对一个已知对端和一把共享密钥执行列举、拉取、续传、发布或删除，而不驱动本机守护进程。 | 对端地址、TCP 端口和共享密钥。这不是 HTTP 管理认证。 |
+| [共用 CLI](../python/docs/cli.zh-CN.md) | 需要在 shell 中用任一可执行文件执行同样的一次性列举、拉取、续传、发布或删除。 | 与 Python Client 相同的对端地址和共享密钥。 |
+
+下面的 HTTP 部分整理了支持的方法和常用字段，不保证所有响应字段或旧版动作均与其他 Sync
+产品完全兼容。CLI 参数和列举格式见[命令行用法](../python/docs/cli.zh-CN.md)和
+[CLI 命令参考](cli-reference.zh-CN.md)。
+
+## 管理 HTTP API
+
+本节介绍**正在运行的守护进程**的管理接口。两个实现使用同一个管理接口。
+
+### 连接与认证
 
 示例基础地址为 `http://127.0.0.1:8888/api/v2`。请使用实际管理地址和端口，
 不要使用对端 TCP/uTP 端口。远程管理优先采用仅监听回环地址的管理接口加 SSH 隧道，
-或者配置可信证书的 HTTPS 及认证。参见[部署指南](rustle-sync-daemon.zh-CN.md)。
+或者配置可信证书的 HTTPS 及认证。参见[部署指南](installation.zh-CN.md)。
 
 - 若未配置认证信息，管理访问仅限回环地址。只要配置了任一种管理认证方式，即使从回环地址访问也需要认证。
 - 如果配置了 `webui.login` 及其密码，使用 HTTP Basic 认证。下面的命令会交互式询问密码，
@@ -77,7 +92,7 @@ SSL context（如果使用私有 CA，可采用
 `ssl.create_default_context(cafile="/path/to/ca.pem")`）。不要禁用证书验证。
 只读状态检查应与修改设置或文件的自动化操作分开。
 
-## 请求与响应约定
+### 请求与响应约定
 
 以下表格中的路径均**相对于 /api/v2**。读取状态使用 `GET`；修改操作须使用所列方法，
 在 `Content-Type: application/json` 请求中提交 JSON 对象及真正的 JSON 布尔值、
@@ -103,7 +118,7 @@ SSL context（如果使用私有 CA，可采用
 不支持的方法可能按接口或实现返回 404 或 405。不要依赖完全相同的可读错误文本，
 也不要依赖断开共享后的响应体完全相同。扫描或设置更新成功不代表远端已经收到文件。
 
-## 节点与设置
+### 节点与设置
 
 | 方法与路径 | 用途及常用字段 |
 | --- | --- |
@@ -123,7 +138,7 @@ Rust 实现还在现代 REST 接口提供 `GET/PATCH /client/schedule`。
 （两个实现均支持其使用的旧版 `getscheduler` / `setscheduler` 动作）。
 Python 返回 404 不代表其不支持计划功能。
 
-## 普通与加密共享
+### 普通与加密共享
 
 | 方法与路径 | 用途及常用字段 |
 | --- | --- |
@@ -155,7 +170,7 @@ Python 返回 404 不代表其不支持计划功能。
 前置条件；不要为了节省本地空间就添加该字段。归档恢复可能同步新版本，
 若明确允许，还可能替换文件。操作前阅读[使用与安全指南](rustle-sync-usage.zh-CN.md)。
 
-## 高级共享与联动设备
+### 高级共享与联动设备
 
 高级共享：
 - `GET /advanced` 列出本地角色；`POST /advanced` 创建所有者共享，
@@ -174,7 +189,7 @@ Python 返回 404 不代表其不支持计划功能。
   `GET /master/devices` 列出设备，`PATCH /master/devices/{id}` 使用
   `name` 重命名设备。在从联动设备移除共享前，请阅读[移除联动共享](rustle-sync-usage.zh-CN.md)。
 
-## 单次文件传输任务
+### 单次文件传输任务
 
 | 方法与路径 | 用途及常用字段 |
 | --- | --- |
@@ -193,7 +208,7 @@ Python 返回 404 不代表其不支持计划功能。
 检查接收方任务状态并核对文件内容。删除失败任务前先恢复仍需使用的暂存文件。
 链接含有敏感访问能力，禁止写进日志。
 
-## 诊断与其他参考
+### 诊断与其他参考
 
 只读检查可使用 `GET /client/history`、`GET /events?after=0&timeout=25`、
 `GET /notifications`、`GET /alerts`、`GET /client/session`、
@@ -208,9 +223,81 @@ Python 返回 404 不代表其不支持计划功能。
 更多未在表格列明的细节请参照[共享管理测试](../e2e/test_management.py)、
 [HTTPS 测试](../e2e/test_management_tls.py)及实际实现
 （[Python REST](../python/rustle_sync/http_api.py)、[Rust REST](../rust/src/daemon.rs)）。
-[单次操作 Python Client API](../python/docs/python-api.zh-CN.md)使用对端地址和共享密钥，
-而不是 HTTP 管理认证信息。
+
+## Python API
+
+Python `Client` 使用共享密钥连接一个已知对端。它不使用 HTTP 管理认证，
+也不会启动或配置本机守护进程。在原生 Windows 上导入 `Client` 目前会引发
+`NotImplementedError`；该平台尚不支持同步。
+
+```python
+from pathlib import Path
+
+from rustle_sync import Client
+
+client = Client(
+    "192.0.2.10",
+    36481,
+    Path("share-key").read_bytes(),
+    peer_id_file="peer.id",
+)
+for entry in client.list_entries(include_deleted=True):
+    print(entry.path, entry.entry_type, entry.state, entry.size)
+client.pull("download", delete=False, cache=".pieces")
+```
+
+`Client` 还提供 `list_files()`、`resume()`、`publish()` 和 `delete()`。
+同样的操作也可通过[共用 CLI](../python/docs/cli.zh-CN.md)执行。
+请将密钥文件和持久对端 ID 放在共享目录之外。不要把读写密钥写入日志或 issue。
+
+### 连接对端
+
+```python
+Client(
+    address, port, key, *,
+    peer_id=None, peer_id_file=None, docker_network=None,
+)
+```
+
+- `address` 为 IPv4 或 IPv6 地址（`str` 或 `ipaddress` 对象）。IPv4 映射的 IPv6 地址会存为 IPv4。
+- `port` 为对端 TCP 端口，范围 1 到 65535。这不是管理 HTTP 端口。
+- `key` 为共享密钥，可以是 `bytes` 或 ASCII 文本；首尾空白会被去掉。普通共享使用 A/B 或 G/H，
+  加密共享使用 D/E/F，设备关联使用 M。发布和删除需要可写的 A、D、G 或 M 密钥。
+  F 密钥只存储密文，不能解密。
+- `peer_id`（20 字节原始值）与 `peer_id_file` 最多指定其中一个。对端 ID 文件可以是 20 字节原始值或
+  40 个十六进制字符；若路径不存在，会创建并保存新 ID。二者都未给出时，会为该 `Client` 生成新 ID。
+- 若设置 `docker_network`，它必须是内部 Docker 网络名称。客户端随后通过该实验中继访问对端。
+  直接 TCP 连接时不要设置。
+
+公开导入为 `from rustle_sync import Client, RemoteFile, RemoteEntry`。每个方法都会自行建立连接。
+
+### 列举文件与条目
+
+| 方法 | 结果 |
+| --- | --- |
+| `list_files()` | 现存普通文件，类型为 `RemoteFile`（`path`、`size`、`pieces`、`available_pieces`），按路径排序 |
+| `list_entries(*, include_deleted=False)` | 文件、目录、符号链接和扩展属性，类型为 `RemoteEntry`；可选包含删除记录 |
+
+`RemoteEntry` 的字段为 `path`、`entry_type`、`state`、`size`、`pieces`、
+`available_pieces`，以及可选的 `mtime`、`perm` 和 `link`。清单类型为 `1` 文件、`2` 目录、
+`3` 符号链接、`5` 扩展属性；状态为 `1` 现存、`2` 已删除。使用 D 或 E 密钥时，列举会解密名称和元数据。
+使用 F 密钥时，列举返回存储的密文路径。
+
+### 拉取、续传、发布与删除
+
+| 方法 | 用途 |
+| --- | --- |
+| `pull(output, *, delete=False, cache=None)` | 将一份快照下载到 `output`，返回已校验的文件数量。之后可复用 `cache`。仅当需要按远端删除记录移除本地条目时才传入 `delete=True`。 |
+| `resume(name, output, cache, *, extra_peers=())` | 通过分片 `cache` 续传一个根路径或嵌套文件。`extra_peers` 为 `(address, port)` 备用对端序列。返回输出 `Path`。 |
+| `publish(source, *, remote_path=None, replace=False)` | 发布普通文件、符号链接或目录树。`remote_path` 默认使用源名称。仅在需要覆盖已有条目时使用 `replace=True`。不能显式发布选择性同步占位文件；目录发布会省略它们。 |
+| `delete(remote_path, *, recursive=False)` | 为现存远端文件或目录发布签名删除。删除非空目录需要 `recursive=True`。返回写入的墓碑数量。 |
+
+对单个对端成功执行 `pull` 或 `publish`，并不能单独证明其他对端已有相同文件。
+请在你关心的目标位置核对内容。未在上表列出的参数见[客户端源码](../python/rustle_sync/client.py)
+和[命令行入口](../python/rustle_sync/__main__.py)。
 
 报告问题前，请删除请求或响应示例中的私人路径、身份、IP 地址、密码、
 API 认证信息、令牌及共享密钥/链接。不要上传真实状态数据库。
-先按照[用户手册](user-manual.zh-CN.md)验证一个可丢弃的测试共享。
+先按照[用两个本地节点验证同步](rustle-sync-usage.zh-CN.md#用两个本地节点验证同步)验证一个可丢弃的测试共享。
+
+[返回文档目录](../README.zh-CN.md#更多详细文档)

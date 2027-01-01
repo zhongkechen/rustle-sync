@@ -2,7 +2,7 @@
 
 English | [简体中文](rustle-sync-hub.zh-CN.md)
 
-Run `rustle-sync hub` on a host that your sync nodes can reach. A Hub helps peers find each other and can relay traffic when they cannot connect directly. The [daemon](rustle-sync-daemon.md) still runs on each device that holds shared files. The Hub does not create folders or store copies of your files, and same-LAN or known-address sync can work without it.
+Run `rustle-sync hub` on a host that your sync nodes can reach. A Hub helps peers find each other and can relay traffic when they cannot connect directly. The [daemon](installation.md) still runs on each device that holds shared files. The Hub does not create folders or store copies of your files, and same-LAN or known-address sync can work without it.
 
 The Tracker and Relay limit connections, pending routes, stored discovery records, and output queues. Each Relay peer may hold at most 128 routes, and each client IP may hold at most 512 routes. Unaccepted `CONNECT` routes expire after 15 seconds. The Relay protects an active registration from being replaced: a new `REGISTER` for a live peer ID is rejected, and a replacement is accepted only after the previous connection is gone. Replacement always tears down leftover routes and sends `CLOSE` to the other side. The legacy protocol still does not authenticate claims on an unused peer ID. Restrict these services to trusted networks or a VPN rather than treating the limits as an access-control boundary. Tracker `la` values must be compact addresses of 4, 6, 16, or 18 bytes, and `la_list` may contain at most 16 such addresses. A raw UDP Tracker announcement may refresh an active registration from the same IP address, but only a stream registration can move it to a different address before it expires.
 
@@ -31,6 +31,12 @@ rustle-sync hub \
   --public-host hub.example.com
 ~~~
 
+To keep Hub HTTP on loopback while still advertising Tracker, Relay and optional DHT bootstrap on all interfaces, use:
+
+```sh
+rustle-sync hub --tracker 0.0.0.0:3000 --relay 0.0.0.0:3001 --conf 127.0.0.1:8080 --dht 0.0.0.0:6881
+```
+
 | Service | Default or example port | What peers need |
 | --- | --- | --- |
 | Tracker | TCP 3000 | Reach this port to discover other peers in the same share. |
@@ -45,7 +51,7 @@ routes are limited per IP, so clients behind the same NAT share those limits.
 
 ## Docker Compose
 
-Save the following as `compose.yaml` in a dedicated Hub directory. It uses the same Rust `v0.6.1` image as the [daemon Compose example](rustle-sync-daemon.md#docker-compose). Daemon shares leave Tracker and Relay off until you enable them. `rustle-sync hub` starts Tracker on TCP/UDP `3000` and Relay on TCP `3001` unless you pass `--no-tracker` or `--no-relay`. This example starts with those listeners off and publishes only HTTP `8080` on host loopback.
+Save the following as `compose.yaml` in a dedicated Hub directory. It uses the same Rust `v0.6.1` image as the [daemon Compose example](installation.md#docker-compose). Daemon shares leave Tracker and Relay off until you enable them. `rustle-sync hub` starts Tracker on TCP/UDP `3000` and Relay on TCP `3001` unless you pass `--no-tracker` or `--no-relay`. This example starts with those listeners off and publishes only HTTP `8080` on host loopback.
 
 ```yaml
 name: rustle-sync-hub

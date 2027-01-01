@@ -27,7 +27,7 @@ Rustle Sync 是一个完全开源的点对点（P2P）文件同步工具。它�
 
 ## 快速开始
 
-首次使用 Rustle Sync？请从[用户手册](docs/user-manual.zh-CN.md)开始，完成安装、首次同步验证及长期部署。
+首次使用 Rustle Sync？请从[用户手册](docs/user-manual.zh-CN.md)查找安装、配置与使用指南。
 
 稳定版 `v0.6.1` 支持 Linux（`x86_64` 与 `aarch64`）及 Apple Silicon macOS（`arm64`）。同步重要数据前请先备份；在不同实现之间测试切换时请使用独立状态卷。
 
@@ -48,7 +48,7 @@ install -d -m 700 rustle-config &&
 
 ### Docker Compose（Linux `amd64` / `arm64`）
 
-把[部署守护进程 — Docker Compose](docs/rustle-sync-daemon.zh-CN.md#docker-compose)中的示例保存为 `compose.yaml`，按该节说明创建配置文件和 `shares/` 目录，然后执行 `docker compose up -d`。示例使用 Rust `v0.6.1` 镜像，用命名卷持久化 `/data`，发布同步端口 `36481/tcp` 与 `36481/udp`，并把管理界面保持在 `127.0.0.1:8888`。自托管 Hub 见 [Hub Docker Compose](docs/rustle-sync-hub.zh-CN.md#docker-compose)。不要使用 `v0.6.0`。
+把[安装与部署 — Docker Compose](docs/installation.zh-CN.md#docker-compose)中的示例保存为 `compose.yaml`，按该节说明创建配置文件和 `shares/` 目录，然后执行 `docker compose up -d`。示例使用 Rust `v0.6.1` 镜像，用命名卷持久化 `/data`，发布同步端口 `36481/tcp` 与 `36481/udp`，并把管理界面保持在 `127.0.0.1:8888`。自托管 Hub 见 [Hub Docker Compose](docs/rustle-sync-hub.zh-CN.md#docker-compose)。不要使用 `v0.6.0`。
 
 ### macOS 应用（仅支持 M 系列处理器）
 
@@ -56,7 +56,7 @@ install -d -m 700 rustle-config &&
 brew install --cask zhongkechen/tap/rustle-sync
 ```
 
-如需 **直接下载 `.dmg`**、**Linux 独立二进制**、**PyPI**、**crates.io**、**macOS 应用详情**、**Docker Compose**，或 **守护进程 / Hub 模式** 说明，请参见[安装与运行模式](docs/installation.zh-CN.md)、[守护进程 Docker Compose](docs/rustle-sync-daemon.zh-CN.md#docker-compose)和 [Hub Docker Compose](docs/rustle-sync-hub.zh-CN.md#docker-compose)。
+如需 **直接下载 `.dmg`**、**Linux 独立二进制**、**PyPI**、**crates.io**、**macOS 应用详情**、**Docker Compose**，或 **守护进程部署** 说明，请参见[安装与部署](docs/installation.zh-CN.md)、[守护进程 Docker Compose](docs/installation.zh-CN.md#docker-compose)和 [Hub Docker Compose](docs/rustle-sync-hub.zh-CN.md#docker-compose)。
 
 ## 设计对比
 
@@ -82,15 +82,14 @@ Rustle Sync、Resilio Sync 和 Syncthing 都可在对端之间同步文件，无
 
 ### 使用指南
 
-- [用户手册](docs/user-manual.zh-CN.md)：从安装到首次同步验证及长期部署的完整指引。
-- [安装与运行模式](docs/installation.zh-CN.md)：Linux 独立二进制、macOS 应用详情、Homebrew、PyPI、crates.io、守护进程模式与 Hub 模式。
-- [守护进程部署](docs/rustle-sync-daemon.zh-CN.md)：启动节点、配置监听地址、状态目录、管理认证，以及 [Docker Compose](docs/rustle-sync-daemon.zh-CN.md#docker-compose)。
+- [用户手册](docs/user-manual.zh-CN.md)：安装、配置、日常使用、Hub、CLI、API 与安全文档的索引。
+- [安装与部署](docs/installation.zh-CN.md)：Linux 独立二进制、macOS 应用详情、Homebrew、PyPI、crates.io、守护进程模式、systemd、[Docker Compose](docs/installation.zh-CN.md#docker-compose)、端口、备份与排查。
+- [配置指南](docs/configuration.zh-CN.md)：启动文件位置、JSONC 语法、优先级、凭据、校验及带注释示例。
+- [启动配置参考](docs/configuration-reference.zh-CN.md)：各字段类型、全新状态默认值、别名及持久化设置。
 - [守护进程日常使用](docs/rustle-sync-usage.zh-CN.md)：创建和加入共享、选择性下载、恢复文件和双节点验证。
-- [高级共享](docs/rustle-sync-usage.zh-CN.md#高级共享)：邀请、审批和逐成员授权。
 - [Hub 指南](docs/rustle-sync-hub.zh-CN.md)：自建 Tracker、中继、DHT 引导、分享链接落地页，以及 [Docker Compose](docs/rustle-sync-hub.zh-CN.md#docker-compose)。
 - [命令行用法](python/docs/cli.zh-CN.md)：Rust 与 Python 共用的 `cli`、`decrypt` 和 `migrate` 命令（列举、拉取、续传、发布、删除、F 副本离线恢复与状态迁移）。
-- [管理 HTTP API 参考](docs/management-api.zh-CN.md)：认证、REST 状态查询、配置、共享及传输自动化。
-- [Python API](python/docs/python-api.zh-CN.md)：在 Python 程序中使用 Rustle Sync。
+- [API 参考](docs/management-api.zh-CN.md)：管理 HTTP API（认证、REST 状态查询、配置、共享及传输自动化）以及 Python Client API。
 - [威胁模型](docs/threat-model.zh-CN.md)：资产、信任边界、已发布的保护措施与已知限制。
 - [安全策略](SECURITY.zh-CN.md)：受支持的版本，以及如何私下报告漏洞。
 

@@ -550,9 +550,14 @@ class PeerSession:
             for entry in files:
                 entry_path(entry, digest_size=self.folder.key.digest_size)
                 # Authenticate all ciphertext fields before interpreting encrypted metadata.
-                wire_entry = _verify_session_entry(
-                    self.folder.key, verifier, entry, getattr(self, "plain_manifest", False),
-                )
+                if hasattr(verifier, "verify_manifest_allow_unauthorized"):
+                    if not verifier.verify_manifest_allow_unauthorized(entry[b"sig"], entry[b"main"]):
+                        continue
+                    wire_entry = entry
+                else:
+                    wire_entry = _verify_session_entry(
+                        self.folder.key, verifier, entry, getattr(self, "plain_manifest", False),
+                    )
                 if self.folder.key.encrypted and self.folder.key.enc_key is not None:
                     self.folder.logical_main(wire_entry[b"main"])
                 verified_files.append(wire_entry)
@@ -564,7 +569,8 @@ class PeerSession:
                 record_size,
                 message.get(b"more", 0),
             )
-            self.offers.push(verifier, verified_files, record_size)
+            if verified_files:
+                self.offers.push(verifier, verified_files, record_size)
             if channel is not None and message.get(b"more", 0) == 0:
                 # Native 3.1.3 can leave an outgoing merge channel open (holding
                 # FolderController busy) after sending its newer `files` batch;

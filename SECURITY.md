@@ -89,5 +89,6 @@ A missing defense that the [threat model](docs/threat-model.md) already describe
 
 - [Threat model](docs/threat-model.md)
 - [User manual](docs/user-manual.md)
-- [Daemon deployment](docs/rustle-sync-daemon.md)
+- [Installation and deployment](docs/installation.md)
+- [Configuration guide](docs/configuration.md)
 - [Hub guide](docs/rustle-sync-hub.md)
