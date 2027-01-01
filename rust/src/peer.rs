@@ -3580,8 +3580,9 @@ mod tests {
     #[test]
     fn same_root_flagged_availability_does_not_refetch_manifest() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let source = dir.path().join("source");
-        let dest = dir.path().join("dest");
+        let root = dir.path().canonicalize()?;
+        let source = root.join("source");
+        let dest = root.join("dest");
         std::fs::create_dir(&source)?;
         std::fs::create_dir(&dest)?;
         std::fs::create_dir(source.join("dir"))?;
@@ -3593,7 +3594,7 @@ mod tests {
         let owner = Arc::new(Folder::new(
             source,
             key,
-            dir.path().join("source-index"),
+            root.join("source-index"),
             [2; 20],
             false,
             Default::default(),
@@ -3603,7 +3604,7 @@ mod tests {
         let receiver = Arc::new(Folder::new(
             dest.clone(),
             read,
-            dir.path().join("dest-index"),
+            root.join("dest-index"),
             [1; 20],
             false,
             crate::folder::Preferences {

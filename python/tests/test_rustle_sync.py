@@ -689,7 +689,7 @@ class SelectiveReconcileTests(unittest.TestCase):
 
     def test_same_root_flagged_availability_does_not_refetch_manifest(self):
         with TemporaryDirectory() as temp, ExitStack() as stack:
-            work = Path(temp)
+            work = Path(temp).resolve()
             owner_key = StandardKey.generate(version=2)
             read_key = StandardKey(owner_key.read_key)
 
