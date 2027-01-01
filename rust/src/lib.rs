@@ -7,12 +7,12 @@ pub mod startup_config;
 
 #[cfg(unix)]
 mod advanced;
-#[cfg(unix)]
+#[cfg_attr(windows, allow(dead_code))] // Shared wire codec; Windows runtime remains gated.
 mod bencode;
 mod bridge_stream;
 #[cfg(unix)]
 pub mod cli;
-#[cfg(unix)]
+#[cfg_attr(windows, allow(dead_code))] // Standard keys and manifests, not the daemon.
 mod crypto;
 #[cfg(unix)]
 pub mod daemon;
@@ -53,7 +53,7 @@ mod tcp_listener;
 mod tracker;
 #[cfg(unix)]
 mod transfer;
-#[cfg(unix)]
+#[cfg_attr(windows, allow(dead_code))]
 mod udp_limits;
 mod udp_listener;
 #[cfg_attr(windows, allow(dead_code))] // Transport foundation; daemon remains gated.

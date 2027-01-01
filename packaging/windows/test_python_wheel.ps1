@@ -28,7 +28,7 @@ try {
         & $python -m unittest discover -s (Join-Path $repository 'python\tests') -p 'test_sample_config.py' -v
         # Exercise installed shared sync implementation, not just CLI metadata.
         # These modules use no unsupported Windows daemon or storage operations.
-        foreach ($suite in @('test_portable_sync_primitives.py', 'test_manifest_budget.py', 'test_ignore.py', 'test_version_order.py')) {
+        foreach ($suite in @('test_portable_sync_primitives.py', 'test_portable_state_records.py', 'test_manifest_budget.py', 'test_ignore.py', 'test_version_order.py')) {
             & $python -m unittest discover -s (Join-Path $repository 'python\tests') -p $suite -v
         }
         & $python (Join-Path $PSScriptRoot 'test_text_contract.py') $cli
