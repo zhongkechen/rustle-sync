@@ -88,7 +88,8 @@ Rustle Sync、Resilio Sync 和 Syncthing 都可在对端之间同步文件，无
 - [守护进程日常使用](docs/rustle-sync-usage.zh-CN.md)：创建和加入共享、选择性下载、恢复文件和双节点验证。
 - [Hub 指南](docs/rustle-sync-hub.zh-CN.md)：自建 Tracker、中继、DHT 引导、分享链接落地页，以及 [Docker Compose](docs/rustle-sync-hub.zh-CN.md#docker-compose)。
 - [命令行用法](python/docs/cli.zh-CN.md)：Rust 与 Python 共用的 `cli`、`decrypt` 和 `migrate` 命令（列举、拉取、续传、发布、删除、F 副本离线恢复与状态迁移）。
-- [API 参考](docs/management-api.zh-CN.md)：管理 HTTP API（认证、REST 状态查询、配置、共享及传输自动化）以及 Python Client API。
+- [管理 HTTP API 参考](docs/management-api.zh-CN.md)：认证、REST 状态查询、配置、共享及传输自动化。
+- [Python API](python/docs/python-api.zh-CN.md)：在 Python 程序中使用 Rustle Sync。
 - [威胁模型](docs/threat-model.zh-CN.md)：资产、信任边界、已发布的保护措施与已知限制。
 - [安全策略](SECURITY.zh-CN.md)：受支持的版本，以及如何私下报告漏洞。
 
