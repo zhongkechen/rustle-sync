@@ -510,7 +510,10 @@ Rustle 所有者仍发送签名拒绝，包括兼容应答格式。签名应答�
 
 `v3` 验证双方轮流担任所有者、离线状态和浏览器显示。无签名应答和替换子流场景
 明确标记为回环 Python 协议夹具，不代表与指定对端互通。即使被测端是 Rust，也须安装
-`./python`。签名专属重试断言留在 `rustle`，不作为后量子测试。
+`./python`。签名专属重试断言留在 `rustle`，不作为后量子测试。其中
+`test_owner_redelivers_signed_denial_on_new_substream` 在 JSON 报告和 CI Summary
+中标注 `signed denial verifier` 协议夹具及测试范围。仅选择夹具用例时，不初始化指定的
+对端；混合选择时，仍为适配器驱动的用例初始化指定对端。
 
 ### 在其他测试框架中复用用例
 

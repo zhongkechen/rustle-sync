@@ -736,7 +736,11 @@ and revocation are not refusals. The exception does not apply to
 The unsigned-owner and replacement-stream cases use explicitly reported
 Python protocol fixtures, not the selected peer. Install `./python` even
 for a Rust target. Signature-specific retry checks remain in `rustle`;
-they do not establish post-quantum coverage.
+they do not establish post-quantum coverage. In particular,
+`test_owner_redelivers_signed_denial_on_new_substream` reports `signed denial verifier`
+as its peer fixture and scope in JSON and the CI Summary. A fixture-only
+selection does not initialize the selected peer; mixed selections still do
+for the adapter-driven cases.
 
 ### What a profile verifies
 
