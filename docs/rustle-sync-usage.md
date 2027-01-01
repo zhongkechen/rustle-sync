@@ -2,7 +2,7 @@
 
 English | [简体中文](rustle-sync-usage.zh-CN.md)
 
-Open the Web UI at `http://127.0.0.1:8888/gui/` on the machine where the daemon runs. If you configured remote management, use the [address or SSH tunnel from the deployment guide](rustle-sync-daemon.md#choose-how-peers-connect). The local path you choose in the UI is on the **daemon's machine**, not necessarily the computer running your browser.
+Open the Web UI at `http://127.0.0.1:8888/gui/` on the machine where the daemon runs. If you configured remote management, use the [address or SSH tunnel from the deployment guide](installation.md#choose-how-peers-connect). The local path you choose in the UI is on the **daemon's machine**, not necessarily the computer running your browser.
 
 The Web UI supports 10 languages (English, Simplified Chinese, Traditional Chinese, Spanish, French, German, Portuguese, Italian, Japanese, and Korean). It follows your browser language by default, and you can switch languages from the selector in the top bar.
 
@@ -205,6 +205,6 @@ This checks a same-host Rustle-to-Rustle direct connection, not WAN discovery, r
 
 ### Sync POSIX owners and groups
 
-Only if you trust every writer, set top-level `"posix_fs_acl_mode": 1` (numeric IDs) or `2` (local name lookup) in the startup JSON and restart. This affects both sending and receiving. Use `ls -ln` on both ends of a test share to check files, empty files and subdirectories, especially when the same name has different IDs on the two nodes. See [daemon configuration](rustle-sync-daemon.md#posix-ownership-and-permissions).
+Only if you trust every writer, set top-level `"posix_fs_acl_mode": 1` (numeric IDs) or `2` (local name lookup) in the startup JSON and restart. This affects both sending and receiving. Use `ls -ln` on both ends of a test share to check files, empty files and subdirectories, especially when the same name has different IDs on the two nodes. See [daemon configuration](installation.md#posix-ownership-and-permissions).
 
 [Back to the documentation index](../README.md#more-documentation)

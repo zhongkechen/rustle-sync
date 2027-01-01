@@ -180,7 +180,7 @@ Rustle Sync 是独立项目，与 Resilio Sync 的发行方无关联，也未获
 ## 部署加固
 
 - 将管理界面绑定到回环地址。不要把管理端口发布到公共接口。
-- 容器部署请保持 `-p 127.0.0.1:8888:8888`（或等效的回环发布）。持久化 `/data`。只挂载 UID 10001 应当读写的目录。[守护进程部署](rustle-sync-daemon.zh-CN.md#docker-compose)中的 Compose 示例遵循同样规则。
+- 容器部署请保持 `-p 127.0.0.1:8888:8888`（或等效的回环发布）。持久化 `/data`。只挂载 UID 10001 应当读写的目录。[安装与部署](installation.zh-CN.md#docker-compose)中的 Compose 示例遵循同样规则。
 - 为守护进程使用专用非 root 账户。状态目录和配置文件仅允许该账户与管理员访问。
 - 将 `directory_root` 设为该服务应当管理的文件夹。
 - 除非明确需要，否则保持 Tracker、中继、公共 DHT 引导和 UPnP 关闭。`use_upnp` 默认为 `false`。
@@ -206,8 +206,9 @@ Rustle Sync 是独立项目，与 Resilio Sync 的发行方无关联，也未获
 
 - [安全策略](../SECURITY.zh-CN.md)
 - [用户手册](user-manual.zh-CN.md)
-- [守护进程部署](rustle-sync-daemon.zh-CN.md)
+- [安装与部署](installation.zh-CN.md)
 - [Hub 指南](rustle-sync-hub.zh-CN.md)
+- [配置指南](configuration.zh-CN.md)
 - [启动配置参考](configuration-reference.zh-CN.md)
 - [DHT 的利弊](adr/0007-dht-peer-discovery.zh-CN.md)
 - [ADR 索引](adr/README.zh-CN.md)

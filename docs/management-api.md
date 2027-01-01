@@ -16,7 +16,7 @@ The example base address is `http://127.0.0.1:8888/api/v2`. Use the actual
 management address and port, not the peer TCP/uTP port. On a remote node,
 prefer a loopback listener with an SSH tunnel, or configured HTTPS with a
 trusted certificate and authentication. See
-[deployment](rustle-sync-daemon.md#choose-how-peers-connect).
+[deployment](installation.md#choose-how-peers-connect).
 
 - With no configured credentials, management access is limited to loopback.
   If either management authentication mode is configured, authenticate even
@@ -247,4 +247,6 @@ peer address and share key, not HTTP management credentials.
 Before reporting a problem, remove private paths, identities, IP addresses,
 passwords, API credentials, tokens and share keys/links from request or response
 examples. Do not attach actual state databases. Start from the
-[user manual](user-manual.md) to verify a disposable share first.
+[usage guide](rustle-sync-usage.md#verify-sync-with-two-local-nodes) to verify a disposable share first.
+
+[Back to the documentation index](../README.md#more-documentation)
