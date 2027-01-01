@@ -42,6 +42,9 @@ try {
     New-Item -ItemType Directory -Path $runtime | Out-Null
     $binary = Join-Path $runtime 'rustle-sync.exe'
     Copy-Item (Join-Path $env:CARGO_TARGET_DIR "$Target\release\rustle-sync.exe") $binary
+    # The opt-in variant must satisfy the same PE dependency contract as
+    # the ordinary executable; verify before restricting the Python PATH.
+    python (Join-Path $PSScriptRoot 'pe_runtime_imports.py') $binary --check-cli
     # The copied executable is alone in its directory; no compiler, Perl,
     # Cargo, external OpenSSL or SQLite DLL paths are available to its loader.
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"

@@ -19,10 +19,18 @@ $work = Join-Path $tempRoot ('rs-' + [guid]::NewGuid().ToString('N').Substring(0
 New-Item -ItemType Directory -Path $work | Out-Null
 Write-Host "MSVC bootstrap work directory: $work"
 $previousTarget = $env:CARGO_TARGET_DIR
+$previousEncodedFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
     rustup toolchain install $toolchain --profile minimal
     rustup run $toolchain rustc -Vv
     $env:CARGO_TARGET_DIR = Join-Path $work 'target'
+    # Compile the Windows target with the static MSVC C runtime so the
+    # executable does not silently rely on hosted-runner redistributables.
+    # Encoded flags override ambient RUSTFLAGS and apply to target crates.
+    $env:CARGO_ENCODED_RUSTFLAGS = "-C$([char]31)target-feature=+crt-static"
+    $cfg = rustup run $toolchain rustc --target $target -C target-feature=+crt-static --print cfg
+    if ($cfg -notcontains 'target_feature="crt-static"') { throw 'Static CRT configuration missing' }
+    python -m unittest discover -s $PSScriptRoot -p 'test_pe_runtime_imports.py' -v
     $stage = Join-Path $work 'source'
     python (Join-Path $PSScriptRoot 'stage_rust.py') stage $stage
 
@@ -51,6 +59,9 @@ try {
     ) {
         throw 'Not a Windows AMD64 PE executable'
     }
+    # Inspect both normal and delay imports and run all CLI/refusal checks
+    # from a clean directory with system-only PATH, even outside PRs.
+    python (Join-Path $PSScriptRoot 'pe_runtime_imports.py') $binary --check-cli
     Push-Location $work
     try {
         & $binary --version
@@ -67,6 +78,7 @@ try {
     }
     & (Join-Path $PSScriptRoot 'test_rust_native_dependencies.ps1') -Stage $stage -Work $work -Toolchain $toolchain -Target $target
 } finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedFlags
     $env:CARGO_TARGET_DIR = $previousTarget
     Remove-Item -LiteralPath $work -Recurse -Force
 }

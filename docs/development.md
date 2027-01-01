@@ -47,7 +47,10 @@ from `resources/` even if Git checked out symlinks as regular files. It builds
 a wheel into a disposable directory, installs it outside the checkout and
 verifies the executable's version, help and command discovery, configuration
 inspection, exact bundled resources, and installed cryptography/SQLite authentication
-and schema/reopen checks. Runtime operations explicitly refuse
+and schema/reopen checks. The installed wheel also runs the portable signed
+manifest/piece metadata, directory pagination, ignore and version-order tests.
+POSIX ownership and native piece-cache storage fail explicitly when unavailable;
+this does not enable Windows synchronization. Runtime operations explicitly refuse
 to run before accessing state or starting network listeners. The Windows
 bootstrap workflow does not replace existing Linux/macOS gates or publish a
 release.
@@ -63,8 +66,11 @@ with PowerShell 7, Python 3.13, rustup, MSVC build tools and Perl installed, exe
 The script stages canonical Rust assets, SQL schema, TLS parameters and test
 vectors; builds and tests with `x86_64-pc-windows-msvc` and locked dependencies;
 checks the archive resource bytes and PE architecture; then runs the actual
-release-mode executable outside the checkout. Help, version and startup
-configuration inspection are available. All runtime operations refuse before
+release-mode executable outside the checkout. The build uses target-scoped
+`-C target-feature=+crt-static` for the MSVC C runtime and verifies the ordinary
+and delay-loaded PE import tables in both executable variants against an explicit
+Windows OS library allowlist. Help, version, each of the five subcommands' help,
+and startup configuration inspection are available. All runtime operations refuse before
 opening state or keys or binding any listeners. The script also builds a
 separate development-only feature variant of the actual executable using
 `--features windows-native-deps-probe`. It uses the locked OpenSSL binding and
@@ -76,11 +82,11 @@ MSVC and Perl; the probe disables NASM to avoid an extra build prerequisite.
 The executable is copied alone to a clean directory and run with a system-only
 PATH, verifies native symbols belong to that executable, executes AES-GCM
 (including tamper rejection), verified local TLS and canonical SQLite schema
-creation/reopen, and cleans its temporary database. This probe does not
-change the ordinary bootstrap or development ZIP and does not install or
-publish a release. A clean directory and system-only PATH on a hosted runner
-are not a clean Windows VM without the MSVC runtime redistributable; that
-installation acceptance remains separate. The full Windows synchronization backend, filesystem
+creation/reopen, and cleans its temporary database. Both executables reject direct and delayed redistributable, OpenSSL and SQLite
+DLL dependencies and run with a system-only PATH; the ZIP remains development-only.
+No installation or publication occurs. This is stronger dependency evidence,
+not a clean Windows installation test: runtime operation and clean-machine
+acceptance remain separate. The full Windows synchronization backend, filesystem
 and network operations, and native interoperability remain
 future work tracked by
 [#109](https://github.com/zhongkechen/rustle-sync/issues/109).
