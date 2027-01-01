@@ -13,7 +13,7 @@ Or build from a repository checkout in the `python/` directory with `python3 -m 
 
 - [Command-line guide](https://github.com/zhongkechen/rustle-sync/blob/master/python/docs/cli.md)
 - [Python API](https://github.com/zhongkechen/rustle-sync/blob/master/docs/management-api.md#python-api)
-- [Daemon deployment](https://github.com/zhongkechen/rustle-sync/blob/master/docs/rustle-sync-daemon.md)
+- [Daemon deployment](https://github.com/zhongkechen/rustle-sync/blob/master/docs/installation.md)
 - [Development and tests](https://github.com/zhongkechen/rustle-sync/blob/master/docs/development.md)
 
 Licensed under MPL-2.0.

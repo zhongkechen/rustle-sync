@@ -2,13 +2,13 @@
 
 [English](rustle-sync-hub.md) | 简体中文
 
-把 `rustle-sync hub` 跑在同步节点都能访问的主机上。Hub 帮对端互相发现，并在不能直连时中继流量。持有共享文件的设备仍各自运行[守护进程](rustle-sync-daemon.zh-CN.md)。Hub 不创建共享，也不存放文件副本；同一局域网或已知地址直连都可以不经 Hub。
+把 `rustle-sync hub` 跑在同步节点都能访问的主机上。Hub 帮对端互相发现，并在不能直连时中继流量。持有共享文件的设备仍各自运行[守护进程](installation.zh-CN.md)。Hub 不创建共享，也不存放文件副本；同一局域网或已知地址直连都可以不经 Hub。
 
 Tracker 和 Relay 会限制连接数、待确认路由数、发现记录及发送队列的大小。每个 Relay 对端最多保留 128 条路由，每个客户端 IP 最多保留 512 条路由。未确认的 `CONNECT` 路由会在 15 秒后过期。Relay 不允许替换仍在线的注册：对仍存活对端 ID 的新 `REGISTER` 会被拒绝，只有先前连接已经消失后才接受替换。替换时总会拆除遗留路由并向另一方发送 `CLOSE`。旧协议仍无法认证对未占用对端 ID 的注册请求。请将这些服务限制在可信网络或 VPN 内，不要把资源限制当作访问控制。Tracker 的 `la` 必须是长度为 4、6、16 或 18 字节的紧凑地址，`la_list` 最多包含 16 个这样的地址。同一 IP 地址的原始 UDP 通告可以刷新现有 Tracker 注册；在注册过期前，要换到另一个 IP 地址须通过流式连接重新注册。
 
 ## 在本机试跑
 
-先按 [安装与运行模式](installation.zh-CN.md) 安装 Rustle Sync。打开一个终端启动 Hub：
+先按 [安装与部署](installation.zh-CN.md) 安装 Rustle Sync。打开一个终端启动 Hub：
 
 ~~~sh
 rustle-sync hub --tracker 127.0.0.1:3000 --relay 127.0.0.1:3001 --conf 127.0.0.1:8080
@@ -31,6 +31,12 @@ rustle-sync hub \
   --public-host hub.example.com
 ~~~
 
+若要让 Hub HTTP 保持回环监听，同时在全部接口上提供 Tracker、Relay 和可选 DHT 引导，可以使用：
+
+```sh
+rustle-sync hub --tracker 0.0.0.0:3000 --relay 0.0.0.0:3001 --conf 127.0.0.1:8080 --dht 0.0.0.0:6881
+```
+
 | 服务 | 默认或示例端口 | 对端何时需要访问 |
 | --- | --- | --- |
 | Tracker | TCP 3000 | 需要发现同一共享中的其他对端时。 |
@@ -45,7 +51,7 @@ rustle-sync hub \
 
 ## Docker Compose
 
-把下面的内容保存为专用 Hub 目录中的 `compose.yaml`。它使用与[守护进程 Compose 示例](rustle-sync-daemon.zh-CN.md#docker-compose)相同的 Rust `v0.6.1` 镜像。守护进程上的共享在你启用之前不会使用 Tracker 和 Relay。除非传入 `--no-tracker` 或 `--no-relay`，`rustle-sync hub` 会在 TCP/UDP `3000` 启动 Tracker，并在 TCP `3001` 启动 Relay。本示例默认关闭这两个监听，并且只把 HTTP `8080` 发布到宿主机回环地址。
+把下面的内容保存为专用 Hub 目录中的 `compose.yaml`。它使用与[守护进程 Compose 示例](installation.zh-CN.md#docker-compose)相同的 Rust `v0.6.1` 镜像。守护进程上的共享在你启用之前不会使用 Tracker 和 Relay。除非传入 `--no-tracker` 或 `--no-relay`，`rustle-sync hub` 会在 TCP/UDP `3000` 启动 Tracker，并在 TCP `3001` 启动 Relay。本示例默认关闭这两个监听，并且只把 HTTP `8080` 发布到宿主机回环地址。
 
 ```yaml
 name: rustle-sync-hub

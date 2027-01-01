@@ -5,7 +5,8 @@ English | [简体中文](cli-reference.zh-CN.md)
 Part of the [user manual](user-manual.md). The command shapes below are
 shared between the Rust and Python 0.6.1 executables. Rust also exposes a
 `help` subcommand at the top level and under `cli`; `--help` works in both.
-See [installation](user-manual.md#choose-an-installation), the
+See [installation](installation.md#choose-an-installation), the
+[configuration guide](configuration.md), the
 [startup configuration reference](configuration-reference.md) and
 [one-shot usage guide](../python/docs/cli.md) for practical context.
 An option shown under `cli` goes before the operation (for example `list`);
@@ -29,7 +30,7 @@ rustle-sync cli resume --help
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `--config FILE` | — | Read startup JSON/JSONC; see the field reference. |
+| `--config FILE` | — | Read startup JSON/JSONC; see the [configuration guide](configuration.md) and [field reference](configuration-reference.md). |
 | `--storage DIR` | .rustle-sync | Persistent state volume, one running node per directory. Overrides JSON storage_path. |
 | `--listen HOST:PORT` | 0.0.0.0:0 | Peer TCP listener, 0 auto-selects a port. Overrides JSON address and port. |
 | `--http HOST:PORT, --webui.listen HOST:PORT` | 127.0.0.1:8888 | Management HTTP(S) listener, not peer listener. Remote binding requires credentials. |
@@ -161,7 +162,7 @@ curl -fsS http://127.0.0.1:8080/shares/open -o /dev/null
 ```
 
 An HTTP config response is not proof of actual Tracker/Relay transfers. See
-[Hub deployment](rustle-sync-hub.md), [daemon deployment](rustle-sync-daemon.md),
+[Hub deployment](rustle-sync-hub.md), [installation and deployment](installation.md),
 [offline recovery](../python/docs/cli.md#offline-recovery-from-an-encrypted-replica),
 and [migration limitations](../python/docs/cli.md#migrate-a-stopped-clients-state).
 The ordinary read-only CLI does not grant write access: only a writable key

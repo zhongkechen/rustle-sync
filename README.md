@@ -27,7 +27,7 @@ Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool.
 
 ## Quick Start
 
-New to Rustle Sync? Follow the [user manual](docs/user-manual.md) from installation to your first verified sync and production deployment.
+New to Rustle Sync? Start from the [user manual](docs/user-manual.md) to find the installation, configuration, and usage guides.
 
 Stable `v0.6.1` supports Linux (`x86_64` and `aarch64`) and macOS on Apple Silicon (`arm64`). Keep backups before syncing important data and use separate state volumes when testing different implementations.
 
@@ -48,7 +48,7 @@ Open <http://127.0.0.1:8888/gui/> and sign in with username `admin` and the gene
 
 ### Docker Compose (Linux `amd64` / `arm64`)
 
-Save the daemon example from [Deploy the daemon — Docker Compose](docs/rustle-sync-daemon.md#docker-compose) as `compose.yaml`, create the config file and `shares/` directory described there, then run `docker compose up -d`. The example uses the Rust `v0.6.1` image, persists `/data` in a named volume, publishes sync ports `36481/tcp` and `36481/udp`, and keeps the management UI on `127.0.0.1:8888`. For a self-hosted Hub, use [Hub Docker Compose](docs/rustle-sync-hub.md#docker-compose). Do not use `v0.6.0`.
+Save the daemon example from [Installation and deployment — Docker Compose](docs/installation.md#docker-compose) as `compose.yaml`, create the config file and `shares/` directory described there, then run `docker compose up -d`. The example uses the Rust `v0.6.1` image, persists `/data` in a named volume, publishes sync ports `36481/tcp` and `36481/udp`, and keeps the management UI on `127.0.0.1:8888`. For a self-hosted Hub, use [Hub Docker Compose](docs/rustle-sync-hub.md#docker-compose). Do not use `v0.6.0`.
 
 ### macOS app (Apple Silicon / M-series only)
 
@@ -56,7 +56,7 @@ Save the daemon example from [Deploy the daemon — Docker Compose](docs/rustle-
 brew install --cask zhongkechen/tap/rustle-sync
 ```
 
-Need the **direct `.dmg` download**, **standalone Linux binary**, **PyPI**, **crates.io**, **macOS app details**, **Docker Compose**, or **Daemon / Hub mode** instructions? See [Installation and running modes](docs/installation.md), [daemon Docker Compose](docs/rustle-sync-daemon.md#docker-compose), and [Hub Docker Compose](docs/rustle-sync-hub.md#docker-compose).
+Need the **direct `.dmg` download**, **standalone Linux binary**, **PyPI**, **crates.io**, **macOS app details**, **Docker Compose**, or **daemon deployment** instructions? See [Installation and deployment](docs/installation.md), [daemon Docker Compose](docs/installation.md#docker-compose), and [Hub Docker Compose](docs/rustle-sync-hub.md#docker-compose).
 
 ## Design Comparison
 
@@ -82,9 +82,10 @@ Rustle Sync, Resilio Sync, and Syncthing all sync files between peers without re
 
 ### User guides
 
-- [User manual](docs/user-manual.md): step-by-step guide from installation to your first verified sync and production deployment.
-- [Installation and running modes](docs/installation.md): standalone Linux binary, macOS app details, Homebrew, PyPI, crates.io, Daemon mode, and Hub mode.
-- [Deploy the daemon](docs/rustle-sync-daemon.md): configure a sync node, listeners, state, management authentication, and [Docker Compose](docs/rustle-sync-daemon.md#docker-compose).
+- [User manual](docs/user-manual.md): index of installation, configuration, usage, Hub, CLI, API, and security guides.
+- [Installation and deployment](docs/installation.md): standalone Linux binary, macOS app details, Homebrew, PyPI, crates.io, daemon mode, systemd, [Docker Compose](docs/installation.md#docker-compose), ports, backup, and troubleshooting.
+- [Configuration guide](docs/configuration.md): startup file locations, JSONC syntax, precedence, secrets, validation, and annotated examples.
+- [Startup configuration reference](docs/configuration-reference.md): per-key types, fresh-state defaults, aliases, and persisted settings.
 - [Use a running node](docs/rustle-sync-usage.md): create and join shares, download selectively, restore files, and verify sync with two local nodes.
 - [Hub guide](docs/rustle-sync-hub.md): self-host Tracker, Relay, DHT bootstrap, the share-link landing page, and [Docker Compose](docs/rustle-sync-hub.md#docker-compose).
 - [Command-line usage](python/docs/cli.md): shared Rust/Python `cli`, `decrypt`, and `migrate` commands (list, pull, resume, publish, delete, offline F-replica recovery, and state migration).

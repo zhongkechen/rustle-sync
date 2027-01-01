@@ -10,7 +10,7 @@
 
 - 使用一次性本地账户的 Apple Silicon Mac 及单独的 Linux 主机（Linux 可为真正桥接到测试网卡的虚拟机，需记录区别）。不要使用个人账户、生产数据卷、不可信公共 Wi-Fi 或共享 CI runner 账户进行桌面测试。
 - 采用隔离且可信的测试局域网，不配置公网端口转发。仅允许两台测试主机间所选 TCP 同步端口，以及 LAN 用例的共用 UDP 发现端口。两端管理接口始终只绑定回环地址。不要关闭防火墙、Gatekeeper、SIP 或系统全局隐私保护。
-- 记录确切源代码提交或发布标签、两端可执行文件版本及产物 SHA-256、操作系统版本及构建号（Mac 执行 `sw_vers`，Linux 执行 `uname -sr` 和 `cat /etc/os-release`）、`uname -m`、文件系统与挂载选项、实际大小写敏感性、传输机制和网络拓扑。参考[构建与安装指南](development.zh-CN.md)或[经校验的发布产物](rustle-sync-daemon.zh-CN.md)。验证 Python 环境满足支持的版本和 SSL PSK 要求。Mac 还应验证 App 内附带的 Rust 可执行文件。
+- 记录确切源代码提交或发布标签、两端可执行文件版本及产物 SHA-256、操作系统版本及构建号（Mac 执行 `sw_vers`，Linux 执行 `uname -sr` 和 `cat /etc/os-release`）、`uname -m`、文件系统与挂载选项、实际大小写敏感性、传输机制和网络拓扑。参考[构建与安装指南](development.zh-CN.md)或[经校验的发布产物](installation.zh-CN.md)。验证 Python 环境满足支持的版本和 SSL PSK 要求。Mac 还应验证 App 内附带的 Rust 可执行文件。
 - 每种组合及每种 LAN 模式均使用全新**空**共享、独立状态目录及新密钥。不得将正在运行的状态卷或共享的 `.sync/ID` 复制到另一台主机。删除或重命名仅针对合成测试文件。
 
 在**每台**主机的新终端中执行以下命令，将 CLI 设置为所选已安装可执行文件的绝对路径（Python 使用虚拟环境的 `bin/rustle-sync`）：
@@ -85,7 +85,7 @@ curl --fail --silent --show-error --noproxy '*' --max-time 5 "$API/folders/$FID/
    touch "$SHARE/empty"
    ```
 
-2. 在空闲测试网络上每次基线传输最多等待 120 秒。使用共享的文件、对端页查看进度，随后分别对两端**实际文件系统**的每个文件比较 SHA-256，而非仅依据索引或进度数值。Mac 执行 `shasum -a 256 "$SHARE/mac.bin" "$SHARE/nested/文件.txt" "$SHARE/empty"`；Linux 使用 `sha256sum`，参数相同。验证空文件长度为零、嵌套文件名正确列出。在 Mac 执行 `stat -f '%Lp %m' "$SHARE/mac.bin"`，Linux 执行 `stat -c '%a %Y' "$SHARE/mac.bin"`；若文件系统支持，比较预期 640（八进制）权限与源文件的 epoch 修改时间。不要强求 UID/GID 相等或给予 root 权限：`posix_fs_acl_mode=0`。不支持的元数据单独记录而非算作通过。如需测试命名 xattr 或所有者映射，另用独立夹具并遵循[元数据说明](rustle-sync-usage.zh-CN.md)及 [POSIX 配置](rustle-sync-daemon.zh-CN.md)。
+2. 在空闲测试网络上每次基线传输最多等待 120 秒。使用共享的文件、对端页查看进度，随后分别对两端**实际文件系统**的每个文件比较 SHA-256，而非仅依据索引或进度数值。Mac 执行 `shasum -a 256 "$SHARE/mac.bin" "$SHARE/nested/文件.txt" "$SHARE/empty"`；Linux 使用 `sha256sum`，参数相同。验证空文件长度为零、嵌套文件名正确列出。在 Mac 执行 `stat -f '%Lp %m' "$SHARE/mac.bin"`，Linux 执行 `stat -c '%a %Y' "$SHARE/mac.bin"`；若文件系统支持，比较预期 640（八进制）权限与源文件的 epoch 修改时间。不要强求 UID/GID 相等或给予 root 权限：`posix_fs_acl_mode=0`。不支持的元数据单独记录而非算作通过。如需测试命名 xattr 或所有者映射，另用独立夹具并遵循[元数据说明](rustle-sync-usage.zh-CN.md)及 [POSIX 配置](installation.zh-CN.md#posix-属主和权限)。
 3. 在 Linux 重复创建和暂存新的 8 MiB `linux.bin` 并发布，验证 Mac 实际文件哈希；另暂存不同内容进行替换，再比较。检查首个 Mac 文件仍不变。基线场景中不要在新文件初次下载时替换它。
 4. 在 Linux 将 `linux.bin` 改名为 `renamed.bin`，要求 Mac 目录列表仅显示新名称且哈希不变。在 Mac 删除测试文件 `renamed.bin`（此共享有意设为读写），要求 Linux 文件消失且 `mac.bin` 内容不变。记录两项操作，区分本地归档与活动文件。
 5. **只停止 Mac**，从 Linux 暂存并发布新 `offline.bin`，再用原状态启动 Mac。要求新文件哈希一致、共享及对端身份保持不变、已删除路径不会复活。再反向重复（停止 Linux，在 Mac 发布新的内容）；两端重扫及再次重启后核对完整预期活动文件列表（排除内部 `.sync`）、哈希和删除状态。
