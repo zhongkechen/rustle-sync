@@ -28,7 +28,7 @@ Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool.
 - **Resilio Sync interoperability.** Direct connections to a known peer can pull or publish files for some standard shares.
 - **Transports.** Direct connections use TCP and [uTP v1 (BEP 29)](https://www.bittorrent.org/beps/bep_0029.html). QUIC is planned in [ADR 0008](docs/adr/0008-quic-direct-transport.md). Full post-quantum protection is planned in [ADR 0002](docs/adr/0002-hybrid-post-quantum-transport.md) and [ADR 0003](docs/adr/0003-encrypted-shares-and-ciphertext-replicas.md).
 
-If you are comparing tools: Resilio Sync is proprietary, enables vendor tracker and relay by default, and supports TCP plus uTP/uTP2/uTP3. Syncthing is open source under MPL-2.0, joins peers by device ID, and enables public discovery and relay by default. Syncthing supports ignore rules; one-time file links and placeholder-based on-demand downloads are outside its documented feature set.
+If you are comparing tools: Resilio Sync is proprietary, enables vendor tracker and relay by default, and supports TCP plus uTP/uTP2/uTP3. Syncthing is open source under MPL-2.0, joins peers by device ID, and enables public discovery and relay by default. Syncthing supports ignore rules, but not one-time file links or placeholder-based on-demand downloads.
 
 > **Disclaimer**
 >

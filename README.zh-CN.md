@@ -28,7 +28,7 @@ Rustle Sync 是一个完全开源的点对点（P2P）文件同步工具。它�
 - **与 Resilio Sync 互操作。** 通过已知地址直连对端，可拉取或发布部分标准共享的文件。
 - **传输协议。** 直连使用 TCP 和 [uTP v1（BEP 29）](https://www.bittorrent.org/beps/bep_0029.html)。QUIC 仍在计划中，见 [ADR 0008](docs/adr/0008-quic-direct-transport.zh-CN.md)。完整后量子保护同样处于计划阶段，见 [ADR 0002](docs/adr/0002-hybrid-post-quantum-transport.zh-CN.md) 与 [ADR 0003](docs/adr/0003-encrypted-shares-and-ciphertext-replicas.zh-CN.md)。
 
-若同时比较其他工具：Resilio Sync 为专有软件，默认启用厂商 Tracker 和中继，并支持 TCP 以及 uTP/uTP2/uTP3。Syncthing 以 MPL-2.0 开源，通过设备 ID 加入对端，并默认启用公共发现和中继。Syncthing 支持忽略规则；一次性文件链接和基于占位符的按需下载不在其已文档化的功能范围内。
+若同时比较其他工具：Resilio Sync 为专有软件，默认启用厂商 Tracker 和中继，并支持 TCP 以及 uTP/uTP2/uTP3。Syncthing 以 MPL-2.0 开源，通过设备 ID 加入对端，并默认启用公共发现和中继。Syncthing 支持忽略规则，但不支持一次性文件链接和基于占位符的按需下载。
 
 > **免责声明**
 >
