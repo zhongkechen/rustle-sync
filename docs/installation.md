@@ -142,6 +142,39 @@ For writable shares, the daemon remembers the actual directory behind the config
 
 For self-hosted discovery, relay, and share-link landing pages, see the [Hub guide](rustle-sync-hub.md).
 
+### Windows desktop Web UI access foundation (development)
+
+Windows desktop launchers must use a separate per-user directory under the
+trusted local profile, not a shared installation directory. The launcher
+foundation can generate a 256-bit random API key on first run and store it in
+an owner-only, protected Windows ACL configuration file. It does not rewrite
+existing files or replace credentials when validation fails. Reopening uses the
+same private key; the shared dashboard already accepts an API key in its
+authentication modal. A future tray must provide an explicit reveal/copy
+control, not put the key into a URL, process argument, browser history, log or
+environment variable. The dashboard keeps the entered key in memory rather
+than browser storage.
+
+The private launcher mode passes only the configuration filename, binds
+management to IPv4 loopback, and will not return the local Web UI URL unless
+its own child owns the connected endpoint, rejects anonymous API access and
+accepts the configured key. If a port is busy, do not attach to that server:
+select another unused port or report the conflict. Explicit configurations with the same canonical API-key-only object may be
+supplied without changing their bytes, but this foundation requires the same
+private ACL and matching key; general JSONC config import and explicit
+TLS/Basic-only tray readiness are future work. Separately configured
+CLI instances are unchanged. If the generated file is missing, damaged or
+has an unsafe ACL, stop the owned daemon and explicitly recover or reconfigure
+the credential; do not overwrite the file with a silent reset. Do not disclose
+the key to other accounts, and do not treat loopback alone as an access
+boundary on a shared PC.
+
+This is a launcher foundation, not a shipped Windows tray or synchronization
+runtime. Actual two-ordinary-account access, fast switching, sign-out, restart
+and upgrade tests remain necessary. Windows administrators and processes
+running as the same user are not isolated by this design; HTTP loopback
+does not defend against privileged traffic interception.
+
 ## Standalone Linux binary and systemd
 
 Download the x86_64 or aarch64 `.tar.gz` and matching `.sha256` from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases). In the download directory run `sha256sum -c <archive>.sha256` followed by `tar -xzf <archive>` (substitute the actual filename). The bundled binary targets glibc 2.35+ and Linux 5.15+ (Ubuntu 22.04+, Debian 12+; not musl or glibc 2.34 on RHEL/Rocky 9). OpenSSL, SQLite and management assets are embedded. The [standalone Linux binary](#standalone-linux-binary) section above shows a user-local install of the same archive.
@@ -322,36 +355,3 @@ Channel-specific upgrade commands are in [Homebrew](#homebrew-macos-and-linux) a
 Once the node is running, follow the [usage guide](rustle-sync-usage.md) to create a share, join with a key, and verify sync on two nodes. For assets, trust boundaries, and hardening, see the [threat model](threat-model.md).
 
 [Back to the documentation index](../README.md#more-documentation)
-
-### Windows desktop Web UI access foundation (development)
-
-Windows desktop launchers must use a separate per-user directory under the
-trusted local profile, not a shared installation directory. The launcher
-foundation can generate a 256-bit random API key on first run and store it in
-an owner-only, protected Windows ACL configuration file. It does not rewrite
-existing files or replace credentials when validation fails. Reopening uses the
-same private key; the shared dashboard already accepts an API key in its
-authentication modal. A future tray must provide an explicit reveal/copy
-control, not put the key into a URL, process argument, browser history, log or
-environment variable. The dashboard keeps the entered key in memory rather
-than browser storage.
-
-The private launcher mode passes only the configuration filename, binds
-management to IPv4 loopback, and will not return the local Web UI URL unless
-its own child owns the connected endpoint, rejects anonymous API access and
-accepts the configured key. If a port is busy, do not attach to that server:
-select another unused port or report the conflict. Explicit configurations with the same canonical API-key-only object may be
-supplied without changing their bytes, but this foundation requires the same
-private ACL and matching key; general JSONC config import and explicit
-TLS/Basic-only tray readiness are future work. Separately configured
-CLI instances are unchanged. If the generated file is missing, damaged or
-has an unsafe ACL, stop the owned daemon and explicitly recover or reconfigure
-the credential; do not overwrite the file with a silent reset. Do not disclose
-the key to other accounts, and do not treat loopback alone as an access
-boundary on a shared PC.
-
-This is a launcher foundation, not a shipped Windows tray or synchronization
-runtime. Actual two-ordinary-account access, fast switching, sign-out, restart
-and upgrade tests remain necessary. Windows administrators and processes
-running as the same user are not isolated by this design; HTTP loopback
-does not defend against privileged traffic interception.
