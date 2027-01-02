@@ -1992,6 +1992,32 @@ class LanAndMultiSourceTests(unittest.TestCase):
             extra_peers=[("192.0.2.11", 36482), ("2001:db8::12", 36483)],
         )
 
+    def test_cli_resume_multi_peer_reconnects_once_on_eof(self):
+        out_dir, cache_dir = self.folder / "out", self.folder / "cache"
+        target = out_dir / "demo.bin"
+        client = Client(ADDRESS, PORT, READ_KEY, peer_id=PEER)
+        with (
+            patch("rustle_sync.client.transport", return_value=nullcontext(Mock())) as mock_transport,
+            patch("rustle_sync.client.time.sleep") as mock_sleep,
+            patch(
+                "rustle_sync.client.resume",
+                side_effect=[EOFError("cap"), EOFError("cap"), EOFError("stream closed"), target],
+            ) as mock_resume,
+        ):
+            result = client.resume("demo.bin", out_dir, cache_dir, extra_peers=[("192.0.2.11", 36482)])
+        self.assertEqual(result, target)
+        self.assertEqual(mock_transport.call_count, 4)
+        self.assertEqual(mock_sleep.call_count, 2)
+        self.assertEqual(
+            [call.args[1:3] for call in mock_resume.call_args_list],
+            [
+                (IPv4Address("192.0.2.10"), 36481),
+                (IPv4Address("192.0.2.10"), 36481),
+                (IPv4Address("192.0.2.11"), 36482),
+                (IPv4Address("192.0.2.11"), 36482),
+            ],
+        )
+
     def test_local_version_cycles_write_times_for_same_owner_edits(self):
         target = self.folder / "status.dat"
         target.write_bytes(b"status=0")

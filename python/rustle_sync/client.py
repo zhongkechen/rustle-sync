@@ -182,17 +182,28 @@ class Client:
             peers.append((addr, raw_port))
         last_error = None
         for addr, port in peers:
-            try:
-                with transport(addr, port, self.docker_network) as wire:
-                    result = resume(
-                        wire, addr, port, self._key, parts, output, cache,
-                        None, peer_id=self.peer_id, fail_on_bad_piece=False,
-                    )
-                if result is not None:
-                    return result
-            except (EOFError, OSError, ValueError) as error:
-                last_error = error
-                print(f"Peer {addr}:{port} did not complete transfer ({error}); trying next peer", flush=True)
+            for attempt in range(2):
+                try:
+                    with transport(addr, port, self.docker_network) as wire:
+                        result = resume(
+                            wire, addr, port, self._key, parts, output, cache,
+                            None, peer_id=self.peer_id, fail_on_bad_piece=False,
+                        )
+                    if result is not None:
+                        return result
+                    break
+                except EOFError as error:
+                    last_error = error
+                    if attempt == 0:
+                        # An original peer can close the stream while retiring a previous torrent.
+                        print(f"Peer {addr}:{port} closed the stream ({error}); reconnecting once", flush=True)
+                        time.sleep(1)
+                        continue
+                    print(f"Peer {addr}:{port} did not complete transfer ({error}); trying next peer", flush=True)
+                except (OSError, ValueError) as error:
+                    last_error = error
+                    print(f"Peer {addr}:{port} did not complete transfer ({error}); trying next peer", flush=True)
+                    break
         if last_error is not None:
             raise last_error
         raise ValueError("Configured peers lack some pieces; verified progress was saved in the cache")
