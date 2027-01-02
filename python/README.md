@@ -11,7 +11,7 @@ rustle-sync --version
 
 Or build from a repository checkout in the `python/` directory with `python3 -m pip install .`.
 
-- [Command-line guide](https://github.com/zhongkechen/rustle-sync/blob/master/python/docs/cli.md)
+- [Command-line guide](https://github.com/zhongkechen/rustle-sync/blob/master/docs/cli-reference.md)
 - [Python API](https://github.com/zhongkechen/rustle-sync/blob/master/python/docs/python-api.md)
 - [Daemon deployment](https://github.com/zhongkechen/rustle-sync/blob/master/docs/installation.md)
 - [Development and tests](https://github.com/zhongkechen/rustle-sync/blob/master/docs/development.md)

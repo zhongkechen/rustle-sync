@@ -90,8 +90,7 @@ Start here to find the guide for installing, configuring, or using Rustle Sync. 
 
 ### Automate
 
-- [CLI command reference](docs/cli-reference.md): shared `serve`, `hub`, and one-shot command flags.
-- [Command-line usage](python/docs/cli.md): one-shot list, pull, resume, publish, delete, offline recovery, and migration.
+- [CLI command reference](docs/cli-reference.md): `serve`, `hub`, one-shot list, pull, resume, publish, delete, offline recovery, and migration parameters and usage.
 - [Management HTTP API reference](docs/management-api.md): authenticated REST status, configuration, share and transfer automation.
 - [Python API](python/docs/python-api.md): use Rustle Sync from Python.
 
