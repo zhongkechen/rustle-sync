@@ -28,7 +28,7 @@ class RequiredChecks(unittest.TestCase):
 
     def test_gate_dependencies(self):
         for workflow, name, jobs in (
-            ("rust-ci", "Rust", "unit-tests, rust-e2e"),
+            ("rust-ci", "Rust", "unit-tests, rust-e2e, protected-storage-contract"),
             ("python-ci", "Python", "python-tests, compatibility"),
             ("macos-ci", "macOS", "verify, dmg, verify-dmg"),
             ("packaging-ci", "Packaging",
@@ -58,7 +58,7 @@ class RequiredChecks(unittest.TestCase):
             ("packaging/homebrew/README.md", set()),
             ("packaging/macos/build-dmg.sh", {"dmg"}),
             (".github/workflows/macos-ci.yml", {"verify", "dmg", "verify-dmg"}),
-            ("rust/src/lib.rs", {"unit-tests", "rust-e2e", "verify", "dmg", "container-rust", "linux-release"}),
+            ("rust/src/lib.rs", {"unit-tests", "rust-e2e", "protected-storage-contract", "verify", "dmg", "container-rust", "linux-release"}),
             ("python/tests/new\nfile.py", {"python-tests", "verify"}),
             ("rust/tests/example.rs", {"unit-tests", "verify"}),
             ("python/rustle_sync/client.py", {"python-tests", "compatibility", "rust-e2e", "verify",
@@ -244,18 +244,25 @@ class RequiredChecks(unittest.TestCase):
                         fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
                         self.assertEqual(json.loads(fields["selected"]), expected[workflow])
 
-    def test_gate_accepts_only_the_expected_pair(self):
+    def test_protected_storage_selection(self):
+        for path in ("rust/tests/protected_db.rs", "python/rustle_sync/protected_db.py",
+                     "resources/vectors/volume-key-v1.json", "e2e/protected_db_handoff.py"):
+            self.assertIn("protected-storage-contract", select_jobs([path])["rust-ci"])
+        self.assertNotIn("protected-storage-contract", select_jobs(["docs/README.md"])["rust-ci"])
+
+    def test_gate_accepts_only_the_expected_states(self):
         states = ("success", "skipped", "failure", "cancelled", "abandoned")
-        for jobs in ([], ["unit-tests"], ["rust-e2e"], ["unit-tests", "rust-e2e"]):
-            for first, second in itertools.product(states, repeat=2):
-                with self.subTest(jobs=jobs, first=first, second=second):
+        job_names = list(JOBS["rust-ci"])
+        for selected in itertools.product((False, True), repeat=len(job_names)):
+            jobs = [job for job, enabled in zip(job_names, selected) if enabled]
+            expected = tuple("success" if enabled else "skipped" for enabled in selected)
+            for results in itertools.product(states, repeat=len(job_names)):
+                with self.subTest(jobs=jobs, results=results):
                     needs = {
                         "changes": {"result": "success", "outputs": {"selected": json.dumps(jobs)}},
-                        "unit-tests": {"result": first},
-                        "rust-e2e": {"result": second},
+                        **{job: {"result": result} for job, result in zip(job_names, results)},
                     }
-                    if (first == ("success" if "unit-tests" in jobs else "skipped") and
-                            second == ("success" if "rust-e2e" in jobs else "skipped")):
+                    if results == expected:
                         check_gate("rust-ci", needs)
                     else:
                         with self.assertRaises(SystemExit):

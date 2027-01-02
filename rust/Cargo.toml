@@ -10,6 +10,7 @@ readme = "README.md"
 include = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "src/**", "assets/**"]
 
 [features]
+protected-db = ["rusqlite/bundled-sqlcipher"]
 # Development-only executable probe; no change to default CLI or release builds.
 windows-native-deps-probe = [
     "dep:openssl", "dep:openssl-sys", "dep:rusqlite", "dep:tempfile",

@@ -36,6 +36,15 @@ JOBS = {
     "rust-ci": {
         "unit-tests": RS_TESTS | {".github/actions/test-rust/**"},
         "rust-e2e": PEERS | {".github/actions/test-peers/**"},
+        "protected-storage-contract": {
+            "rust/src/protected_*", "rust/src/volume_key.rs", "rust/src/lib.rs",
+            "rust/src/daemon/sqlite_store.rs", "rust/src/folder/stored_index.rs",
+            "rust/tests/protected_*", "rust/tests/volume_key.rs",
+            "rust/Cargo.toml", "rust/Cargo.lock",
+            "python/rustle_sync/protected_*", "python/rustle_sync/volume_key.py",
+            "python/rustle_sync/store.py", "python/pyproject.toml",
+            "resources/sql/**", "resources/vectors/**", "e2e/protected_*",
+        },
     },
     "macos-ci": {
         "verify": PY_TESTS | RS_TESTS | PEERS | ROUTING | {

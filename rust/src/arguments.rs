@@ -7,6 +7,15 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 
+/// Requested local storage policy, independent of management authentication.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub enum StorageProtection {
+    #[default]
+    Auto,
+    Plain,
+    Encrypted,
+}
+
 /// Arguments for the direct peer CLI.
 #[derive(Args)]
 pub struct Direct {

@@ -154,6 +154,10 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 The Python tests don't require a third-party sync client. Check the results for platform-specific tests that were skipped.
 
+ADR 0001 component tests compare the exact bencoded bytes of protected object references in Python and Rust. They cover the complete `object_refs.data` dictionary, ordered extents, the empty-file representation, and rejection of unknown or duplicate fields. The [protected SQL schema](../resources/sql/storage-v1-protected.sql) creates the table only in protected databases. SQLCipher component tests read reference rows written by the other implementation and verify that a failed reference update rolls back the owning archive change. The cross-language object test also rejects otherwise valid ciphertext when its referenced extent differs, before writing any plaintext. The fixture also reconstructs ordered multi-object records in a private destination-side temporary file and exposes no file when a referenced extent cannot be opened and authenticated. A separate component verifies every referenced extent by discarding authenticated plaintext in memory, without staging it on disk. Real cross-language fixtures reject a corrupt, missing or symlinked final extent, wrong purpose and insufficient byte budget, without modifying ciphertext. This is byte verification alone, not an authorization or object-collection decision. The protected database component can also authenticate the complete committed object-reference inventory from its read-only recovered view, with aggregate mapping, extent and byte budgets. The caller supplies trusted archive stores keyed by exact root bytes; missing mappings cannot redirect reads to arbitrary paths. Tests check a mixed volume/archival inventory, corrupt ciphertext and a missing object referenced only by committed WAL; neither reader changes the original database or sidecars. Durable object publication opens the store root without following a symlink and uses that directory descriptor for temporary creation, immutable linking, cleanup and sync. Both implementations reject symlinked store roots and object directories without writing through them. The protected preflight also resolves every `partial_stage_progress` column; both readers refuse a missing table or column before reopening the original for writes. This is a schema check, not support for protected download staging. The archive-publication component accepts an already observed archive owner and a durable, authenticated reference under a trusted root. It checks that the canonical fingerprint extent agrees, opens the database with the same key used for authenticating the referenced objects, and inserts the owner and mapping in one durable SQLCipher transaction. Real stopped Rust → Python → Rust tests inject a failure on reference insertion, reject corrupt or mismatched extents, unrelated database keys and duplicate owners, and retain existing ciphertext. The caller remains responsible for the original archive digest, lock, generation publication and any eventual collection. The daemons do not yet use this mapping or open protected volumes.
+
+The protected database preflight also validates the ADR 0001 selection and exclusion arrays with a shared raw-path codec: lowercase hex of complete relative bytes, including invalid UTF-8 names, without a fallback to ordinary text. Shared vectors cover reserved components, path depth and malformed arrays; the stopped SQLCipher handoff reads and updates raw selections across both implementations and malformed protected paths are rejected before writing the original database. This is a protected-storage component only. The live plain-volume daemon now also stores raw-byte selections as tagged lowercase hex; see the end-to-end tests below. The protected component does not activate protected volumes or upgrade a legacy representation: future protected migration must identify the source representation explicitly, never infer it from hex-looking names, and validate the conversion transactionally.
+
 ### Windows transport bridge and listener foundation
 
 The internal Rust uTP and Relay byte streams use a common bridge abstraction.
@@ -671,7 +675,7 @@ Assign each case to the earliest baseline whose **Personal entitlement** permits
 | --- | --- |
 | `v2` | Features available with the Resilio Sync 2.8.1 Personal/Free entitlement (e.g., standard A/B and G/H shares and encrypted D/E/F shares, transports, LAN and Tracker discovery, metadata, archive, recovery, migration, and local management/storage checks for those features). |
 | `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include Personal-enabled advanced sharing, linked devices (M), and selective sync. Workflows combining capabilities use the earliest baseline that covers the whole workflow. Selecting `v3` also runs all `v2` cases. |
-| `rustle` or `all` (default) | Rustle Sync extensions, including DHT peer discovery and signed denial delivery over a replacement invitation substream. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
+| `rustle` or `all` (default) | Rustle Sync extension behavior, including DHT peer discovery, startup refusal of unsupported protected volumes and invalid standalone transfer-job or advanced-share state, and verification of signed denial over a replacement invitation substream. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
 
 Run the [DHT discovery cases](adr/0007-dht-peer-discovery.md#verification) with `--profile rustle --feature discovery --case '*dht*'`. They use isolated BEP 5 nodes to check DHT-only file delivery and self-connection filtering. A separate case enables a local Tracker to identify a previously discovered self address. The local HTTP settings test stays in `v3` because it checks DHT preferences on the target, including a linked-device identity, without contacting a peer.
 
@@ -996,6 +1000,8 @@ to combine network and applicable format checks. Restart the same target
 where testing persistence; do not swap daemons for every feature.
 Use disposable data only.
 
+The invalid-volume suite also checks that daemons without ADR 0005 support accept only records explicitly tagged `advanced` at version 1, and reject untagged or unsupported advanced share state. The stopped-volume fixture compares the database and the user file before and after refusal. The suite also verifies that invalid transfer job states, directions, stage paths and missing service registrations are rejected before startup writes, with staged files unchanged.
+
 The selective A/B history case checks an independently decoded, authorized signature for every expected live file and tombstone before comparing the same volume after restart. The implementation suites exercise rollback and extension-field preservation by injecting faults directly into disposable SQLite volumes; the E2E job case exercises normal API and restart behavior.
 
 Stopped Resilio imports convert the per-share index to Rustle SQLite. For supported shares, `migrate` reads complete `.!sync` ranges at their final offsets and accepts only pieces matching the signed version. A stale bitmap does not prevent reuse of verified bytes; the report counts those pieces as `recovered_unmarked_pieces` within `verified_pieces`. Incomplete or unverified ranges still need downloading. Offline migration does not modify the source index or existing staged file. Once the imported share is resumed, Rustle owns its staging file and retires it after successful installation.
@@ -1084,6 +1090,21 @@ do not exercise them. Repeat both handoff sequences with synthetic data.
       changes until reconciliation. Interrupt the checkpoint update and file
       installation separately, then resume with the other daemon. A historical
       export must leave the live checkpoint and files untouched.
+
+### Stable-volume upgrade verification
+
+Follow the [ADR 0001 upgrade contract](adr/0001-local-storage-format.md#stable-volume-upgrades).
+There is no preceding stable protected-volume format yet. Component tests
+verify that both implementations refuse an unsupported version without
+rewriting the encrypted database. This does not verify a release upgrade.
+
+Starting with the first stable release, keep disposable representative volumes
+written by both released implementations, with the exact release versions and
+test credentials recorded. On each subsequent stable release, use those
+fixtures for in-place upgrade, interrupted upgrade and cross-implementation
+restart, and unsupported downgrade checks. Use the shared E2E runner for
+daemon behavior; current-schema fixtures cannot substitute for the previous
+release's output.
 
 ## Release versions and publishing
 

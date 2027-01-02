@@ -105,6 +105,10 @@ impl Job {
         Ok(hex::encode(ShareKey::parse(&self.key)?.share))
     }
 
+    pub(super) fn disk_key(&self) -> &str {
+        &self.key
+    }
+
     pub(super) fn active_on_disk(&self) -> bool {
         matches!(self.state, WORKING | SEEDING)
     }
@@ -146,13 +150,13 @@ impl Job {
             ),
             "unsupported transfer job state"
         );
-        job.key = ShareKey::parse(raw["key"].as_str().context("missing transfer share key")?)?.text;
+        let raw_key = raw["key"].as_str().context("missing transfer share key")?;
+        job.key = ShareKey::parse(raw_key)?.text;
+        ensure!(job.key == raw_key, "noncanonical transfer share key");
         ensure!(
-            Path::new(
-                raw["staging_path"]
-                    .as_str()
-                    .context("missing transfer stage")?
-            ) == job.disk_stage(storage),
+            raw["staging_path"]
+                .as_str()
+                .is_some_and(|path| { job.disk_stage(storage).as_os_str() == OsStr::new(path) }),
             "unexpected transfer staging directory"
         );
         job.name = raw["name"]
@@ -170,14 +174,47 @@ impl Job {
         job.created = raw["created_at"]
             .as_i64()
             .context("missing transfer creation timestamp")?;
+        // Defaults apply only to absent fields. Invalid expiry must never become unlimited.
+        for field in ["finish_time", "expiration"] {
+            ensure!(
+                raw.get(field).is_none_or(Value::is_i64),
+                "invalid transfer {field}"
+            );
+        }
+        for field in ["ttl", "total_size", "total_files"] {
+            ensure!(
+                raw.get(field).is_none_or(Value::is_u64),
+                "invalid transfer {field}"
+            );
+        }
+        for field in ["usehosts", "searchlan", "searchdht", "usetracker", "relay"] {
+            ensure!(
+                raw.get(field).is_none_or(Value::is_boolean),
+                "invalid transfer {field}"
+            );
+        }
+        for field in ["tree_hash", "link", "error"] {
+            ensure!(
+                raw.get(field).is_none_or(Value::is_string),
+                "invalid transfer {field}"
+            );
+        }
         job.finished = raw["finish_time"].as_i64().unwrap_or_default();
         job.expiration = raw["expiration"].as_i64().unwrap_or_default();
-        job.ttl = raw["ttl"].as_u64().unwrap_or_default();
+        job.ttl = raw["ttl"].as_u64().unwrap_or(3 * 86400);
+        ensure!(
+            !job.master || job.ttl <= MAX_TTL,
+            "invalid transfer lifetime"
+        );
         job.size = raw["total_size"].as_u64().unwrap_or_default();
         job.files = raw["total_files"].as_u64().unwrap_or_default().try_into()?;
         job.link = raw["link"].as_str().unwrap_or_default().to_owned();
         job.error = raw["error"].as_str().unwrap_or_default().to_owned();
         job.tree_hash = raw["tree_hash"].as_str().unwrap_or_default().to_owned();
+        ensure!(
+            raw.get("hosts").is_none_or(Value::is_array),
+            "invalid transfer hosts"
+        );
         job.hosts = raw
             .get("hosts")
             .map(host_list)
@@ -204,8 +241,39 @@ impl Job {
             .iter()
             .map(|entry| entry.src_path.clone())
             .collect();
-        job.delivered = raw.get("delivered_files").cloned().map(serde_json::from_value::<Vec<Value>>).transpose()?.unwrap_or_default()
-            .into_iter().map(|entry| json!({"name":entry["tree_path"], "path":entry["dest_path"], "size":entry["size"]})).collect();
+        if let Some(files) = raw.get("delivered_files") {
+            for entry in files.as_array().context("invalid delivered files")? {
+                ensure!(
+                    entry["tree_path"].is_string()
+                        && entry["dest_path"].is_string()
+                        && entry["size"].is_u64(),
+                    "invalid delivered file"
+                );
+                job.delivered.push(json!({"name":entry["tree_path"], "path":entry["dest_path"], "size":entry["size"]}));
+            }
+        }
+        for (items, field) in [("sources", "src_path"), ("delivered_files", "dest_path")] {
+            let mut paths = BTreeSet::new();
+            for item in raw[items].as_array().into_iter().flatten() {
+                ensure!(
+                    paths.insert(item[field].as_str().context("invalid transfer path")?),
+                    "duplicate transfer path"
+                );
+                let mut files = BTreeSet::new();
+                if items == "sources" {
+                    for file in item["files"].as_array().into_iter().flatten() {
+                        ensure!(
+                            files.insert(
+                                file["path"]
+                                    .as_str()
+                                    .context("invalid transfer file path")?
+                            ),
+                            "duplicate transfer file path"
+                        );
+                    }
+                }
+            }
+        }
         Ok(job)
     }
 
@@ -353,6 +421,7 @@ impl Invitation {
         } else {
             value.trim_start_matches(['#', '?'])
         };
+        ensure!(query.split('&').count() <= 64, "too many transfer fields");
         let mut fields = std::collections::BTreeMap::new();
         for (name, value) in form_urlencoded::parse(query.as_bytes()).take(65) {
             ensure!(
@@ -373,10 +442,26 @@ impl Invitation {
             Ok(fields
                 .get(field)
                 .filter(|value| !value.is_empty())
-                .map(|value| value.parse::<u64>())
+                .map(|value| -> Result<u64> {
+                    ensure!(
+                        value.bytes().all(|b| b.is_ascii_digit()),
+                        "invalid transfer field {field}"
+                    );
+                    Ok(value.parse::<i64>()? as u64)
+                })
                 .transpose()?
                 .unwrap_or_default())
         };
+        number("t")?;
+        if let Some(hosts) = fields.get("h") {
+            for host in hosts.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                ensure!(
+                    host.rsplit_once(':')
+                        .is_some_and(|(_, port)| port.bytes().all(|c| c.is_ascii_digit())),
+                    "invalid transfer port"
+                );
+            }
+        }
         Ok(Self {
             key,
             name: fields

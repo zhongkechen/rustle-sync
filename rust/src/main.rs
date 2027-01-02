@@ -7,9 +7,9 @@ mod native_dependency_probe;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use rustle_sync::arguments::{Direct, Hub, Migration};
+use rustle_sync::arguments::{Direct, Hub, Migration, StorageProtection};
 #[cfg(unix)]
-use rustle_sync::daemon::{migrate_state, serve, Options};
+use rustle_sync::daemon::{migrate_state, serve_with_storage_protection, Options};
 use rustle_sync::startup_config::{print_config, SAMPLE_CONFIG};
 #[cfg(unix)]
 use rustle_sync::{cli, decrypt, hub};
@@ -39,6 +39,9 @@ enum Command {
         config: Option<PathBuf>,
         #[arg(long)]
         storage: Option<PathBuf>,
+        /// Choose local storage protection independently of management authentication.
+        #[arg(long, value_enum, default_value = "auto")]
+        storage_protection: StorageProtection,
         #[arg(long)]
         listen: Option<String>,
         #[arg(long, visible_alias = "webui.listen")]
@@ -114,6 +117,7 @@ fn run(command: Command) -> Result<()> {
         Command::Serve {
             config,
             storage,
+            storage_protection,
             listen,
             http,
             link_url,
@@ -131,16 +135,19 @@ fn run(command: Command) -> Result<()> {
                 println!("{value}");
                 Ok(())
             } else {
-                serve(Options {
-                    config,
-                    storage,
-                    listen,
-                    http,
-                    link_url,
-                    interval,
-                    max_parallel_peers,
-                    verbose,
-                })
+                serve_with_storage_protection(
+                    Options {
+                        config,
+                        storage,
+                        listen,
+                        http,
+                        link_url,
+                        interval,
+                        max_parallel_peers,
+                        verbose,
+                    },
+                    storage_protection,
+                )
             }
         }
         Command::Decrypt {
