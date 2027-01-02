@@ -2,7 +2,7 @@
 
 English | [简体中文](installation.zh-CN.md)
 
-This guide covers all installation channels and how to run and deploy a daemon. For the fastest way to try Rustle Sync (Docker and Homebrew for macOS Apple Silicon), see [Quick Start](../README.md#quick-start). For the startup JSON format, see the [configuration guide](configuration.md) and the [startup configuration reference](configuration-reference.md).
+This guide covers all installation channels and how to run and deploy a daemon. For the fastest way to try Rustle Sync (Docker and Homebrew for macOS Apple Silicon), see [Quick Start](../README.md#quick-start). For the startup JSON format, see the [configuration guide](configuration.md).
 
 Choose a published version from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) and use matching release versions across deployment channels. The commands below use `v0.6.1` as an example; replace the version with the published release you choose, and use only assets and packages that are available for that release.
 
@@ -229,7 +229,7 @@ If the UI does not load, confirm the daemon is listening on `127.0.0.1:8888` and
 
 ## Startup configuration
 
-See the [configuration guide](configuration.md) for file locations, JSONC syntax, precedence, secrets, reload behaviour and annotated examples. See the [configuration reference](configuration-reference.md) for all startup fields, types, fresh-state defaults, and persisted settings.
+See the [configuration guide](configuration.md) for file locations, JSONC syntax, precedence, secrets, reload behaviour, annotated examples, and all startup fields, types, fresh-state defaults and persisted settings.
 
 Use `rustle-sync serve --config /path/to/config.json` to load a configuration file. Startup configuration files support JSONC comments (`//` and `/* ... */`). To generate a commented template or validate a file and print normalized standard JSON (with comments stripped), run:
 

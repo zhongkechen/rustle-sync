@@ -209,7 +209,6 @@ Rustle Sync 是独立项目，与 Resilio Sync 的发行方无关联，也未获
 - [安装与部署](installation.zh-CN.md)
 - [Hub 指南](rustle-sync-hub.zh-CN.md)
 - [配置指南](configuration.zh-CN.md)
-- [启动配置参考](configuration-reference.zh-CN.md)
 - [DHT 的利弊](adr/0007-dht-peer-discovery.zh-CN.md)
 - [ADR 索引](adr/README.zh-CN.md)
 

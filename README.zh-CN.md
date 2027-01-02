@@ -81,8 +81,7 @@ open -a "Rustle Sync"
 ### 安装与部署
 
 - [安装与部署](docs/installation.zh-CN.md)：安装已发布版本、启动守护进程，并以服务或容器方式运行。
-- [配置指南](docs/configuration.zh-CN.md)：启动文件位置、JSONC 语法、优先级、凭据、校验及示例。
-- [启动配置参考](docs/configuration-reference.zh-CN.md)：各字段类型、全新状态默认值、别名及持久化设置。
+- [配置指南](docs/configuration.zh-CN.md)：启动配置、示例、字段类型、默认值及持久化设置。
 
 ### 使用已运行的节点
 

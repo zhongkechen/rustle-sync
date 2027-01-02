@@ -81,8 +81,7 @@ Start here to find the guide for installing, configuring, or using Rustle Sync. 
 ### Install and deploy
 
 - [Installation and deployment](docs/installation.md): install a published build, start a daemon, and run it as a service or container.
-- [Configuration guide](docs/configuration.md): startup file locations, JSONC syntax, precedence, secrets, validation, and examples.
-- [Startup configuration reference](docs/configuration-reference.md): per-key types, fresh-state defaults, aliases, and persisted settings.
+- [Configuration guide](docs/configuration.md): startup configuration, examples, field types, defaults and persisted settings.
 
 ### Use a running node
 

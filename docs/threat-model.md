@@ -209,7 +209,6 @@ Do not treat a **Proposed** or **Draft** ADR as shipped behavior.
 - [Installation and deployment](installation.md)
 - [Hub guide](rustle-sync-hub.md)
 - [Configuration guide](configuration.md)
-- [Configuration reference](configuration-reference.md)
 - [DHT privacy tradeoffs](adr/0007-dht-peer-discovery.md)
 - [ADR index](adr/README.md)
 
