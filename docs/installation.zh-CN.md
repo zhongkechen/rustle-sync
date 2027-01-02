@@ -112,7 +112,7 @@ rustle-sync --version
 
 ### 容器镜像
 
-可直接使用的 `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1`（推荐）与 `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` 启动命令请参见 [README 快速开始 — Docker](../README.zh-CN.md#dockerlinux-amd64--arm64)。可重启的 Compose 部署见 [Docker Compose](#docker-compose)。
+可直接使用的 `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1`（推荐）与 `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` 启动命令请参见 [README 快速开始 — 安装](../README.zh-CN.md#安装)。这些命令使用主机网络，以便局域网发现正常工作，并传入 `--http 127.0.0.1:8888`，让默认无密码的 Web UI 只在本机可访问。主机网络仅在 Linux 上得到完整支持；Docker Desktop 在 macOS 和 Windows 上的网络模型不同。镜像的默认启动命令仍在 `0.0.0.0:8888` 监听，以便在桥接网络上由 Docker 发布该端口。可重启的 Compose 部署见 [Docker Compose](#docker-compose)。
 
 ## 运行模式
 
@@ -150,7 +150,7 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 
 ## Docker Compose
 
-把下面的内容保存为专用部署目录中的 `compose.yaml`。示例使用已发布的 Rust `v0.6.1` 镜像。不要使用 `v0.6.0`：该标签的 Linux `arm64` Rust 镜像发布有误。镜像以 UID/GID `10001` 运行，状态目录为 `/data`，启动命令为 `serve --config /config/rustle-sync.json --storage /data --listen 0.0.0.0:36481 --http 0.0.0.0:8888`。管理端口在容器内监听全部接口，以便 Docker 发布；宿主机发布应保持在回环地址。管理端口绑定非回环地址时必须提供凭据。镜像未定义 `HEALTHCHECK`，也不包含 `curl` 一类 HTTP 客户端。
+把下面的内容保存为专用部署目录中的 `compose.yaml`。示例使用已发布的 Rust `v0.6.1` 镜像。不要使用 `v0.6.0`：该标签的 Linux `arm64` Rust 镜像发布有误。镜像以 UID/GID `10001` 运行，状态目录为 `/data`。镜像默认启动命令为 `serve --config /config/rustle-sync.json --storage /data --listen 0.0.0.0:36481 --http 0.0.0.0:8888`。本示例使用主机网络，以便局域网发现正常工作。主机网络会忽略 Compose 端口发布，因此命令把管理接口绑定到 `127.0.0.1:8888`。Web UI 默认无密码，与 macOS 应用一致。主机网络仅在 Linux 上得到完整支持；Docker Desktop 在 macOS 和 Windows 上的网络模型不同。镜像未定义 `HEALTHCHECK`，也不包含 `curl` 一类 HTTP 客户端。
 
 ```yaml
 name: rustle-sync
@@ -161,39 +161,40 @@ services:
     container_name: rustle-sync
     restart: unless-stopped
     user: "10001:10001"
-    ports:
-      - "127.0.0.1:8888:8888"
-      - "36481:36481/tcp"
-      - "36481:36481/udp"
+    network_mode: host
+    command:
+      - serve
+      - --config
+      - /config/rustle-sync.json
+      - --storage
+      - /data
+      - --listen
+      - 0.0.0.0:36481
+      - --http
+      - 127.0.0.1:8888
     volumes:
       - rustle-sync-data:/data
-      - ./rustle-config/rustle-sync.json:/config/rustle-sync.json:ro
       - ./shares:/shares
 
 volumes:
   rustle-sync-data:
 ```
 
-首次启动前先创建配置文件和共享目录。UID `10001` 必须能读取配置并写入 `shares/`。若配置路径不存在，Docker 会把它挂成目录，守护进程无法启动。
+首次启动前先创建共享目录。UID `10001` 必须能写入 `shares/`。如需加载自定义启动文件，先创建 `rustle-config/rustle-sync.json` 并挂载到 `/config/rustle-sync.json`；若配置路径不存在，Docker 会把它挂成目录，守护进程无法启动。
 
 ```sh
-install -d -m 700 rustle-config
 install -d shares
-password=$(openssl rand -hex 24)
-printf '{"directory_root":"/shares","webui":{"login":"admin","password":"%s"}}\n' "$password" \
-  > rustle-config/rustle-sync.json
-chmod 0644 rustle-config/rustle-sync.json
 sudo chown 10001:10001 shares
 docker compose up -d
 ```
 
-打开 <http://127.0.0.1:8888/gui/>，使用用户名 `admin` 和生成的密码登录。`8888` 是管理端口，`36481` 是对端同步端口。在 Web UI 中添加共享时填写**容器内**路径，例如 `/shares/photos`。若改用 Python 镜像，把镜像改为 `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1`，并使用独立状态卷。远程管理时保持回环发布，并使用 `ssh -N -L 8888:127.0.0.1:8888 user@node.example.com`。
+打开 <http://127.0.0.1:8888/gui/>。Web UI 默认无密码。`8888` 是管理端口，`36481` 是对端同步端口。在 Web UI 中添加共享时填写**容器内**路径，例如 `/shares/photos`。若改用 Python 镜像，把镜像改为 `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1`，并使用独立状态卷。远程管理时保持回环绑定，并使用 `ssh -N -L 8888:127.0.0.1:8888 user@node.example.com`。若把 Web UI 暴露到本机或可信网络之外，请在挂载的配置中设置密码，例如 `"webui":{"login":"admin","password":"replace-with-a-private-password"}`。
 
-新建命名卷会继承镜像中 `/data` 的所有权。若改用宿主机目录保存状态，请对该目录执行 `sudo chown -R 10001:10001`。守护进程还会绑定 UDP `3838` 做局域网发现。Docker 桥接网络通常无法可靠转发这些局域网报文；请使用已知同步地址或主机网络。主机网络会停用 Compose 端口发布，因此如使用它，需把命令改为 `--http 127.0.0.1:8888`。
+新建命名卷会继承镜像中 `/data` 的所有权。若改用宿主机目录保存状态，请对该目录执行 `sudo chown -R 10001:10001`。守护进程还会绑定 UDP `3838` 做局域网发现。主机网络可以让这些局域网报文到达守护进程。若改用桥接网络，请发布 `127.0.0.1:8888:8888` 和对端端口，并保留默认的 `--http 0.0.0.0:8888`，以便 Docker 转发管理端口。
 
 用 `docker compose logs -f daemon` 查看日志。排查连接时可在服务命令中加上 `--verbose`。升级前先停止服务，备份配置、状态卷和共享目录，修改镜像标签后再执行 `docker compose pull` 与 `docker compose up -d`。不要假定可以直接降级。复制 `/data` 前先停止守护进程；默认卷名是 `rustle-sync_rustle-sync-data`。状态副本可能包含可读取的密钥，见[威胁模型](threat-model.zh-CN.md)。
 
-若界面无法打开，确认 `docker compose ps` 显示 `8888` 发布在 `127.0.0.1`，并且没有把 `8888` 当成对端端口。若对端一直离线，检查 TCP/UDP `36481`、已知主机和 NAT。若共享报告挂载缺失，恢复原来的绑定挂载。权限错误通常是因为宿主机目录仍属于当前登录账户。参见[创建或加入共享](rustle-sync-usage.zh-CN.md#创建或加入共享)。
+若界面无法打开，确认守护进程正在监听 `127.0.0.1:8888`，并且没有把 `8888` 当成对端端口。若对端一直离线，检查 TCP/UDP `36481`、已知主机和 NAT。若共享报告挂载缺失，恢复原来的绑定挂载。权限错误通常是因为宿主机目录仍属于当前登录账户。参见[创建或加入共享](rustle-sync-usage.zh-CN.md#创建或加入共享)。
 
 ## 启动配置
 
@@ -225,7 +226,7 @@ rustle-sync serve --config /path/to/config.json --print-config
 
 排查连接或重复传输问题时，可为 `rustle-sync serve` 传入 `--verbose` 输出更详细的连接、同步协调和入站文件提议摘要日志。分享日志片段前请先移除真实密钥、密码和令牌。
 
-若需要非回环监听，须配置管理认证。可配置 `webui.login` 与密码，或为 REST 使用 `webui.api_key`；跨主机管理应使用 TLS 或受控隧道。不要将真实凭据提交到仓库。
+若需要非回环监听，须配置管理认证。官方容器镜像除外。可配置 `webui.login` 与密码，或为 REST 使用 `webui.api_key`；跨主机管理应使用 TLS 或受控隧道。不要将真实凭据提交到仓库。
 
 管理请求有并发上限：每个守护进程最多同时接受 64 个管理连接，Rust 守护进程最多同时处理 16 个应用请求。已接受连接的读写空闲超时为 5 秒，TLS 握手在连接工作线程上执行，截止时间为 5 秒，而不是占用监听套接字。因此，停滞的客户端、未完成的上传或始终不开始的握手都不能卡住管理接口或优雅退出。长轮询事件请求会在解码查询参数和表单之后识别，包括经过百分号编码的 `action` 值。需要远程管理时，请使用受信网络或配置了限流的反向代理。
 

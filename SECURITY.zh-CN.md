@@ -88,7 +88,7 @@ Windows 原生同步目前还不是受支持的部署目标。
 ## 相关文档
 
 - [威胁模型](docs/threat-model.zh-CN.md)
-- [用户手册](docs/user-manual.zh-CN.md)
+- [文档目录](README.zh-CN.md#更多详细文档)
 - [安装与部署](docs/installation.zh-CN.md)
 - [配置指南](docs/configuration.zh-CN.md)
 - [Hub 指南](docs/rustle-sync-hub.zh-CN.md)

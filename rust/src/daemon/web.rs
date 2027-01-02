@@ -17,13 +17,15 @@ use subtle::ConstantTimeEq;
 use crate::crypto::{random, ShareKey};
 
 use super::{
-    decode_query, loopback_host, reply, route_request, Node, NotFound, RequestError, WebUi,
+    container_unauthenticated_management, decode_query, loopback_host, reply, route_request, Node,
+    NotFound, RequestError, WebUi,
 };
 
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 pub(super) struct Management {
     pub(super) config: WebUi,
+    pub(super) container: bool,
     cookie: String,
     sessions: Mutex<BTreeMap<String, (String, Instant, bool)>>,
     diagnostic_cursors: Mutex<BTreeMap<String, u64>>,
@@ -64,6 +66,7 @@ impl Management {
         }
         Ok(Self {
             config,
+            container: container_unauthenticated_management(),
             cookie: format!("RUSTLE_GUID_{}", hex::encode(random::<8>())),
             sessions: Mutex::new(BTreeMap::new()),
             diagnostic_cursors: Mutex::new(BTreeMap::new()),
@@ -86,9 +89,10 @@ impl Management {
         if !self.has_basic() {
             return self.key().is_none()
                 && header(request, "Host").is_some_and(loopback_host)
-                && request
-                    .remote_addr()
-                    .is_some_and(|address| address.ip().is_loopback());
+                && (self.container
+                    || request
+                        .remote_addr()
+                        .is_some_and(|address| address.ip().is_loopback()));
         }
         let Some(encoded) =
             header(request, "Authorization").and_then(|value| value.strip_prefix("Basic "))
@@ -1082,6 +1086,7 @@ mod session_policy_tests {
                 api_key: Some("fixture-key".to_owned()),
                 ..WebUi::default()
             },
+            container: false,
             cookie: "fixture-cookie".to_owned(),
             sessions: Mutex::new(BTreeMap::new()),
             diagnostic_cursors: Mutex::new(BTreeMap::new()),

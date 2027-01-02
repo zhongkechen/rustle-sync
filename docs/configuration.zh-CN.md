@@ -2,7 +2,7 @@
 
 [English](configuration.md) | 简体中文
 
-本文属于[用户手册](user-manual.zh-CN.md)，说明 `rustle-sync serve` 使用的**启动配置文件**：文件位置、书写方式、与命令行参数的关系，以及如何使修改生效。各字段的类型、全新状态默认值和允许取值仍以[启动配置参考](configuration-reference.zh-CN.md)为准。两页共用同一份字段目录，因此这里不重复字段表。
+本文属于[文档目录](../README.zh-CN.md#更多详细文档)，说明 `rustle-sync serve` 使用的**启动配置文件**：文件位置、书写方式、与命令行参数的关系，以及如何使修改生效。各字段的类型、全新状态默认值和允许取值仍以[启动配置参考](configuration-reference.zh-CN.md)为准。两页共用同一份字段目录，因此这里不重复字段表。
 
 Rust 与 Python 接受同一套启动对象。仍然存在的差异见[实现说明](#实现说明)。Windows 原生同步尚不是受支持的部署目标。
 
@@ -89,7 +89,7 @@ Hub **不**使用这份 JSON 配置。`rustle-sync hub` 使用命令行参数，
 - `webui.password`、`webui.password_hash`、`webui.password_hash_unified`、`webui.password_hash_salt_unified` 和 `webui.api_key`
 - `webui.ssl_private_key` 中的 TLS 私钥路径
 
-配置文件仅允许服务账户与管理员读取。不要提交真实密钥，不要把它们放进进程参数，也不要把 `--print-config` 输出粘贴到 Issue。状态副本也可能包含可读取的密钥，见[威胁模型](threat-model.zh-CN.md)。管理端口绑定非回环地址时，必须配置带密码的 `webui.login`，或配置 `webui.api_key`。远程管理应使用 TLS 或受控隧道。
+配置文件仅允许服务账户与管理员读取。不要提交真实密钥，不要把它们放进进程参数，也不要把 `--print-config` 输出粘贴到 Issue。状态副本也可能包含可读取的密钥，见[威胁模型](threat-model.zh-CN.md)。管理端口绑定非回环地址时，必须配置带密码的 `webui.login`，或配置 `webui.api_key`。官方容器镜像除外。远程管理应使用 TLS 或受控隧道。
 
 `--dump-sample-config` 会在注释中写出空的凭据占位符。在填入私有值之前，请保持这些字段为注释状态。
 
@@ -231,6 +231,6 @@ rustle-sync serve --config config.jsonc --print-config
 - [CLI 命令参考](cli-reference.zh-CN.md)
 - [Hub 指南](rustle-sync-hub.zh-CN.md)
 - [威胁模型](threat-model.zh-CN.md)
-- [用户手册](user-manual.zh-CN.md)
+- [文档目录](../README.zh-CN.md#更多详细文档)
 
 [返回文档目录](../README.zh-CN.md#更多详细文档)

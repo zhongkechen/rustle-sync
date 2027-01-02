@@ -2,7 +2,7 @@
 
 English | [简体中文](configuration-reference.zh-CN.md)
 
-Part of the [user manual](user-manual.md). This reference describes the
+Part of the [documentation index](../README.md#more-documentation). This reference describes the
 **shared startup JSON** accepted by the Python and Rust daemons in this
 repository. For file locations, JSONC syntax, precedence, secrets, validation
 and annotated examples, see the [configuration guide](configuration.md).
@@ -229,4 +229,4 @@ See [transfer settings](rustle-sync-usage.md#scanning-bandwidth-limits-and-resum
 
 Review the [configuration guide](configuration.md), [installation and deployment guide](installation.md), [Hub guide](rustle-sync-hub.md),
 [DHT privacy tradeoffs](adr/0007-dht-peer-discovery.md), [threat model](threat-model.md)
-and [user manual](user-manual.md) before configuring a service or opening network listeners.
+and [documentation index](../README.md#more-documentation) before configuring a service or opening network listeners.

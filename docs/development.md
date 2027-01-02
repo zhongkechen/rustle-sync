@@ -414,7 +414,7 @@ Chromium (or Google Chrome) and Node.js. The advanced-sharing and signed A/B his
 | --- | --- |
 | Run a single installed CLI against itself | [Discover and run cases](#discover-tests) |
 | Select a feature and run a target/peer pairing | [Feature matrix](#select-a-profile) |
-| Drive a client with a different management API | [External adapters](#external-adapters) |
+| Drive a client with a different management API | [Adapter classes](#adapter-classes) |
 | Check a feature's on-disk contract | [Local storage checks](#verify-local-storage) |
 
 ### Windows console shutdown foundation
