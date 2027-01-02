@@ -29,6 +29,9 @@ class BytePathPlatformScopeTests(unittest.TestCase):
     def test_selected_names_remain_discoverable_on_other_platforms(self):
         with patch("run.host_platform", return_value="darwin"), redirect_stdout(StringIO()) as out:
             self.assertEqual(main(["--profile", "v2", "--list", "--case", "test_non_utf8_filename_*"]), 0)
+            self.assertEqual(set(out.getvalue().splitlines()), {NAMES[0]})
+        with patch("run.host_platform", return_value="darwin"), redirect_stdout(StringIO()) as out:
+            self.assertEqual(main(["--profile", "rustle", "--list", "--case", "test_non_utf8_filename_*"]), 0)
             self.assertEqual(set(out.getvalue().splitlines()), set(NAMES))
 
     def test_explicit_unsupported_selection_does_not_pass(self):
