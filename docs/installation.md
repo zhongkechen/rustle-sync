@@ -348,6 +348,24 @@ Channel-specific upgrade commands are in [Homebrew](#homebrew-macos-and-linux) a
 - Pass `--verbose` when diagnosing connections. Review logs for secrets before sharing excerpts.
 - For Compose-specific checks, see [Docker Compose](#docker-compose). For share workflow checks, see [diagnose and report sync issues](rustle-sync-usage.md#diagnose-and-report-sync-issues).
 
+### A peer stays offline or only shows "Discovered"
+
+- **Symptom:** A peer never comes online, or a standard share lists it only as **Discovered** (see [See a share's peers](rustle-sync-usage.md#see-a-shares-peers)).
+- **Likely cause:** The nodes can see a LAN, Tracker, or DHT candidate but cannot open a sync session, so discovery alone does not mean the peer is reachable.
+- **Fix:** Confirm both daemons are running the same share and neither share is paused. On the same network, keep LAN discovery enabled and allow UDP `3838` locally. Make sure the sync port (TCP/UDP `36481` by default) is reachable by the peer and is not blocked by a firewall or NAT. Under **Known Hosts**, use the peer address with the sync port, for example `192.0.2.10:36481`, never the Web UI port. Across networks, enable Tracker or Relay on the share if no peer is directly reachable. See [Choose how peers connect](#choose-how-peers-connect).
+
+### A Docker volume or share directory is not writable
+
+- **Symptom:** The container exits or logs permission errors when opening its state volume or a share directory.
+- **Likely cause:** The image runs as UID/GID `10001`, but a bind-mounted host directory is still owned by your login account.
+- **Fix:** Create the directories before the first start and give UID/GID `10001` access, for example `install -d shares` followed by `sudo chown 10001:10001 shares`. For a bind-mounted state directory, use `sudo chown -R 10001:10001` on that directory. Do not make the directory writable by everyone. See [Docker Compose](#docker-compose).
+
+### The Web UI port is confused with the sync port
+
+- **Symptom:** The Web UI does not load, or a peer added by address never connects.
+- **Likely cause:** The management port and the sync port were swapped. By default the Web UI is at `http://127.0.0.1:8888/gui/` on management port `8888`, while peers sync over port `36481`.
+- **Fix:** Open `/gui/` on the management port in your browser, and use the sync port in **Known Hosts** and firewall rules for peers. Actual ports depend on your configuration. See [Ports, state and data directories](#ports-state-and-data-directories).
+
 ## Next steps
 
 Once the node is running, follow the [usage guide](rustle-sync-usage.md) to create a share, join with a key, and verify sync on two nodes. For assets, trust boundaries, and hardening, see the [threat model](threat-model.md).
