@@ -49,19 +49,20 @@ docker run -d --name rustle-sync \
   ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1
 ```
 
-打开 <http://127.0.0.1:8888/gui/>。Web UI 默认无密码，与 macOS 应用一致。管理端口应保持绑定在宿主机回环地址，需要同步的目录可挂载到容器 UID 10001 可写的路径。
-
 ### macOS 应用（仅支持 M 系列处理器）
 
 ```sh
 brew install --cask zhongkechen/tap/rustle-sync
+open -a "Rustle Sync"
 ```
+
+这会在菜单栏启动 `Rustle Sync.app`，拉起守护进程，并打开 <http://127.0.0.1:8888/gui/>。也可以从「应用程序」打开 **Rustle Sync**，或在菜单栏选择 **Open Web UI**。
 
 如需 **直接下载 `.dmg`**、**Linux 独立二进制**、**PyPI**、**crates.io**、**macOS 应用详情**，或 **守护进程部署** 说明，请参见[安装与部署](docs/installation.zh-CN.md)。
 
 ### 创建一个简单共享
 
-1. 打开 Web UI，选择「+ 添加共享 → 新建共享」，填写「本地目录绝对路径」。首次测试请使用空目录，取消勾选「允许非空目录 (force)」，再点击「创建并添加」。在 Docker 中，该路径位于容器内。
+1. 打开 Web UI（<http://127.0.0.1:8888/gui/>），选择「+ 添加共享 → 新建共享」，填写「本地目录绝对路径」。首次测试请使用空目录，取消勾选「允许非空目录 (force)」，再点击「创建并添加」。在 Docker 中，该路径位于容器内。
 2. 打开该共享的「密钥与设置」，点击「复制」取得当前密钥。如果另一台设备只需接收文件，请复制「只读密钥 (RO)」。
 3. 在第二台设备上选择「+ 添加共享 → 通过密钥或链接加入」，粘贴密钥，并填写另一处绝对目录。同一局域网可保持勾选「LAN 局域网发现」。
 

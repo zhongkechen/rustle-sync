@@ -49,19 +49,20 @@ docker run -d --name rustle-sync \
   ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1
 ```
 
-Open <http://127.0.0.1:8888/gui/>. The Web UI has no password by default, matching the macOS app. Keep the management port bound to host loopback, and mount directories to sync at paths writable by UID 10001.
-
 ### macOS app (Apple Silicon / M-series only)
 
 ```sh
 brew install --cask zhongkechen/tap/rustle-sync
+open -a "Rustle Sync"
 ```
+
+This starts `Rustle Sync.app` in the menu bar, launches the daemon, and opens the Web UI at <http://127.0.0.1:8888/gui/>. You can also open **Rustle Sync** from Applications, or choose **Open Web UI** from the menu bar.
 
 Need the **direct `.dmg` download**, **standalone Linux binary**, **PyPI**, **crates.io**, **macOS app details**, or **daemon deployment** instructions? See [Installation and deployment](docs/installation.md).
 
 ### Create a simple share
 
-1. Open the Web UI and select **+ Add Share → Create Share**. Enter an **Absolute local directory path**. For a first test, use an empty directory, uncheck **Allow non-empty directory (force)**, and select **Create & Add**. On Docker, that path is inside the container.
+1. Open the Web UI at <http://127.0.0.1:8888/gui/> and select **+ Add Share → Create Share**. Enter an **Absolute local directory path**. For a first test, use an empty directory, uncheck **Allow non-empty directory (force)**, and select **Create & Add**. On Docker, that path is inside the container.
 2. Open the share’s **Keys & Settings** and **Copy** the current key. Use **Read-only key (RO)** if the other device should only receive files.
 3. On the second device, select **+ Add Share → Join with key or link**, paste the key, and choose a different absolute directory. Keep **LAN discovery** enabled on a local network.
 
