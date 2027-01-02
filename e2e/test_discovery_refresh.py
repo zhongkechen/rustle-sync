@@ -75,7 +75,7 @@ class DiscoveryRefreshTests(DaemonTestCase):
             ))
             settings = {
                 "tracker_refresh_interval": 0.5, "config_refresh_interval": 1,
-                "tracker_protocols": ["tcp"], "tunnel_protocols": [protocol],
+                "tunnel_protocols": [protocol],
                 "lan_discovery": False, "enable_dht": False, "enable_utp": False,
                 "use_upnp": False, "relay_fallback_delay": 0.0,
             }
@@ -94,7 +94,8 @@ class DiscoveryRefreshTests(DaemonTestCase):
             ) as old_origin:
                 old_source = self.start_node("old-source", command=self.peer_command,
                                              sync_conf_url=old_origin + "/sync.conf", **settings)
-                target = self.start_node("refresh-target", sync_conf_url=origin, **settings)
+                target = self.start_node("refresh-target", sync_conf_url=origin,
+                                         tracker_protocols=["tcp"], **settings)
                 process = target.process
                 owner = old_source.control("share_create", path=str(old_source.share), version=2, **prefs)
                 fid = target.http("POST", "folders", {
