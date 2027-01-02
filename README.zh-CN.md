@@ -18,11 +18,21 @@ Rustle Sync 是一个完全开源的点对点（P2P）文件同步工具。它�
 
 ![Rustle Sync 演示：创建加密共享、复制密钥、在另一台设备粘贴加入并完成同步](docs/assets/demo-zh.gif)
 
+- **开源。** Rustle Sync 以 [MPL-2.0](LICENSE) 开源。Python 实现用于功能验证，[Rust 实现](rust/README.md)适合作为生产守护进程。
 - **轻松创建和加入共享。** 选择目录即可生成共享密钥；在其他设备上粘贴密钥并选择本地目录即可加入，无需单独配对设备。密钥决定只读或读写权限。[高级共享](docs/rustle-sync-usage.zh-CN.md#高级共享)支持逐成员审批、授权和撤销。
 - **临时发文件。** 生成一个会过期的链接，不用为一次传输建立长期共享。
 - **断点续传。** 传输中断后可继续，甚至可从拥有相同文件版本的其他设备续传。
 - **选择性同步。** 只同步需要的文件，支持忽略规则和 Web UI 选择性下载。Linux 与 macOS 可开启 `.rsls` 占位符，显示尚未下载的文件。开启归档后也可恢复旧版本。
-- **跨网络同步。** 在局域网自动发现对端，或自建发现与中继服务，在无法直连时继续传输。
+- **无需厂商服务器即可跨网络同步。** 对端可通过局域网或已知地址连接。Tracker 和中继默认关闭，需要时再运行[自托管 Hub](docs/rustle-sync-hub.zh-CN.md)。按文件夹启用的 [BEP 5 DHT](docs/adr/0007-dht-peer-discovery.zh-CN.md) 为可选功能，支持自建引导节点，默认无公共引导节点。
+- **密文副本。** F 密钥允许对端保存并转发密文，但不能解密文件夹内容。
+- **与 Resilio Sync 互操作。** 通过已知地址直连对端，可拉取或发布部分标准共享的文件。
+- **传输协议。** 直连使用 TCP 和 [uTP v1（BEP 29）](https://www.bittorrent.org/beps/bep_0029.html)。QUIC 仍在计划中，见 [ADR 0008](docs/adr/0008-quic-direct-transport.zh-CN.md)。完整后量子保护同样处于计划阶段，见 [ADR 0002](docs/adr/0002-hybrid-post-quantum-transport.zh-CN.md) 与 [ADR 0003](docs/adr/0003-encrypted-shares-and-ciphertext-replicas.zh-CN.md)。
+
+若同时比较其他工具：Resilio Sync 为专有软件，默认启用厂商 Tracker 和中继，并支持 TCP 以及 uTP/uTP2/uTP3。Syncthing 以 MPL-2.0 开源，通过设备 ID 加入对端，并默认启用公共发现和中继。Syncthing 支持忽略规则；一次性文件链接和基于占位符的按需下载不在其已文档化的功能范围内。
+
+> **免责声明**
+>
+> **Rustle Sync** 是独立项目，与 Resilio Sync 的发行方无关联，也未获其背书。提及该产品仅用于标识对比对象及说明互操作性。
 
 ## 快速开始
 
@@ -56,22 +66,6 @@ brew install --cask zhongkechen/tap/rustle-sync
 3. 在第二台设备上选择「+ 添加共享 → 通过密钥或链接加入」，粘贴密钥，并填写另一处绝对目录。同一局域网可保持勾选「LAN 局域网发现」。
 
 界面中的目录路径位于运行守护进程的主机上。共享类型、已知主机和双节点检查见[创建或加入共享](docs/rustle-sync-usage.zh-CN.md#创建或加入共享)。
-
-## 为什么选择 Rustle Sync
-
-如果你需要可自行审查、无需厂商云账号、并能用共享密钥加入的点对点文件夹同步，可以考虑 Rustle Sync。
-
-- **代码可阅读、可自行运行。** Rustle Sync 以 [MPL-2.0](LICENSE) 开源。Python 实现用于功能验证，[Rust 实现](rust/README.md)适合作为生产守护进程。项目仍在持续增加功能并完善 Rust 实现。
-- **不依赖厂商发现或中继服务器。** 对端可通过局域网或已知地址连接。Tracker 和中继默认关闭，需要时再运行[自托管 Hub](docs/rustle-sync-hub.zh-CN.md)。按文件夹启用的 [BEP 5 DHT](docs/adr/0007-dht-peer-discovery.zh-CN.md) 为可选功能，支持自建引导节点，默认无公共引导节点。
-- **可以把密文放在不应解密的主机上。** F 密钥允许该对端保存并转发密文，但不能解密文件夹内容。
-- **可以连接部分现有的 Resilio Sync 标准共享。** 通过已知地址直连对端，可拉取或发布受支持类型的共享文件。
-- **当前直连传输为 TCP 和 [uTP v1（BEP 29）](https://www.bittorrent.org/beps/bep_0029.html)。** QUIC 仍在计划中，见 [ADR 0008](docs/adr/0008-quic-direct-transport.zh-CN.md)。完整后量子保护同样处于计划阶段，见 [ADR 0002](docs/adr/0002-hybrid-post-quantum-transport.zh-CN.md) 与 [ADR 0003](docs/adr/0003-encrypted-shares-and-ciphertext-replicas.zh-CN.md)。
-
-若同时比较其他工具：Resilio Sync 为专有软件，默认启用厂商 Tracker 和中继，并支持 TCP 以及 uTP/uTP2/uTP3。Syncthing 以 MPL-2.0 开源，通过设备 ID 加入对端，并默认启用公共发现和中继。Syncthing 支持忽略规则；一次性文件链接和基于占位符的按需下载不在其已文档化的功能范围内。
-
-> **免责声明**
->
-> **Rustle Sync** 是独立项目，与 Resilio Sync 的发行方无关联，也未获其背书。提及该产品仅用于标识对比对象及说明互操作性。
 
 ## 更多详细文档
 
