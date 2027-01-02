@@ -23,7 +23,7 @@ Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool.
 - **Send files once.** Create an expiring link without setting up a permanent share.
 - **Resume interrupted transfers.** Pick up where you left off, even from another peer that has the same file version.
 - **Selective sync.** Sync only the files you need, with ignore rules and Web UI selective downloads. Optional `.rsls` placeholders on Linux and macOS show files that have not been downloaded yet. You can also restore older versions when archiving is enabled.
-- **Connect across networks without vendor servers.** Peers can use LAN discovery or known addresses. Tracker and relay stay off until you run a [self-hosted Hub](docs/rustle-sync-hub.md). Per-folder [BEP 5 DHT](docs/adr/0007-dht-peer-discovery.md) is opt-in, with self-hosted bootstrap and no default public seeds.
+- **Sync across networks without vendor servers.** Peers find each other over the LAN or [DHT](docs/adr/0007-dht-peer-discovery.md), and you can [self-host a tracker and relay](docs/rustle-sync-hub.md).
 - **Ciphertext replicas.** An F key lets a peer store and forward ciphertext without decrypting the folder.
 - **Resilio Sync interoperability.** Direct connections to a known peer can pull or publish files for some standard shares.
 - **Transports.** Direct connections use TCP and [uTP v1 (BEP 29)](https://www.bittorrent.org/beps/bep_0029.html). QUIC is planned in [ADR 0008](docs/adr/0008-quic-direct-transport.md). Full post-quantum protection is planned in [ADR 0002](docs/adr/0002-hybrid-post-quantum-transport.md) and [ADR 0003](docs/adr/0003-encrypted-shares-and-ciphertext-replicas.md).

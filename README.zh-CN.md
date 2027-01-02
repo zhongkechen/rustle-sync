@@ -23,7 +23,7 @@ Rustle Sync 是一个完全开源的点对点（P2P）文件同步工具。它�
 - **临时发文件。** 生成一个会过期的链接，不用为一次传输建立长期共享。
 - **断点续传。** 传输中断后可继续，甚至可从拥有相同文件版本的其他设备续传。
 - **选择性同步。** 只同步需要的文件，支持忽略规则和 Web UI 选择性下载。Linux 与 macOS 可开启 `.rsls` 占位符，显示尚未下载的文件。开启归档后也可恢复旧版本。
-- **无需厂商服务器即可跨网络同步。** 对端可通过局域网或已知地址连接。Tracker 和中继默认关闭，需要时再运行[自托管 Hub](docs/rustle-sync-hub.zh-CN.md)。按文件夹启用的 [BEP 5 DHT](docs/adr/0007-dht-peer-discovery.zh-CN.md) 为可选功能，支持自建引导节点，默认无公共引导节点。
+- **无需厂商服务器即可跨网络同步。** 对端可通过局域网或 [DHT](docs/adr/0007-dht-peer-discovery.zh-CN.md) 发现彼此，也可以[自建 Tracker 和中继](docs/rustle-sync-hub.zh-CN.md)。
 - **密文副本。** F 密钥允许对端保存并转发密文，但不能解密文件夹内容。
 - **与 Resilio Sync 互操作。** 通过已知地址直连对端，可拉取或发布部分标准共享的文件。
 - **传输协议。** 直连使用 TCP 和 [uTP v1（BEP 29）](https://www.bittorrent.org/beps/bep_0029.html)。QUIC 仍在计划中，见 [ADR 0008](docs/adr/0008-quic-direct-transport.zh-CN.md)。完整后量子保护同样处于计划阶段，见 [ADR 0002](docs/adr/0002-hybrid-post-quantum-transport.zh-CN.md) 与 [ADR 0003](docs/adr/0003-encrypted-shares-and-ciphertext-replicas.zh-CN.md)。
