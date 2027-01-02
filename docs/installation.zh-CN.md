@@ -150,7 +150,7 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 
 ## Docker Compose
 
-把下面的内容保存为专用部署目录中的 `compose.yaml`。示例使用已发布的 Rust `v0.6.1` 镜像。不要使用 `v0.6.0`：该标签的 Linux `arm64` Rust 镜像发布有误。镜像以 UID/GID `10001` 运行，状态目录为 `/data`。镜像默认启动命令为 `serve --config /config/rustle-sync.json --storage /data --listen 0.0.0.0:36481 --http 0.0.0.0:8888`。本示例使用主机网络，以便局域网发现正常工作。主机网络会忽略 Compose 端口发布，因此命令把管理接口绑定到 `127.0.0.1:8888`。Web UI 默认无密码，与 macOS 应用一致。主机网络仅在 Linux 上得到完整支持；Docker Desktop 在 macOS 和 Windows 上的网络模型不同。镜像未定义 `HEALTHCHECK`，也不包含 `curl` 一类 HTTP 客户端。
+把下面的内容保存为专用部署目录中的 `compose.yaml`。示例使用已发布的 Rust `v0.6.1` 镜像。不要使用 `v0.6.0`：该标签的 Linux `arm64` Rust 镜像发布有误。镜像以 UID/GID `10001` 运行，状态目录为 `/data`。已发布的 `v0.6.1` 镜像启动命令为 `serve --config /config/rustle-sync.json --storage /data --listen 0.0.0.0:36481 --http 0.0.0.0:8888`，但该标签不包含 `/config/rustle-sync.json`，守护进程会退出。本示例省略 `--config`。本示例使用主机网络，以便局域网发现正常工作。主机网络会忽略 Compose 端口发布，因此命令把管理接口绑定到 `127.0.0.1:8888`。Web UI 默认无密码，与 macOS 应用一致。主机网络仅在 Linux 上得到完整支持；Docker Desktop 在 macOS 和 Windows 上的网络模型不同。镜像未定义 `HEALTHCHECK`，也不包含 `curl` 一类 HTTP 客户端。
 
 ```yaml
 name: rustle-sync
@@ -164,8 +164,6 @@ services:
     network_mode: host
     command:
       - serve
-      - --config
-      - /config/rustle-sync.json
       - --storage
       - /data
       - --listen
