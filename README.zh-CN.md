@@ -83,12 +83,10 @@ open -a "Rustle Sync"
 - [安装与部署](docs/installation.zh-CN.md)：安装已发布版本、启动守护进程，并以服务或容器方式运行。
 - [配置指南](docs/configuration.zh-CN.md)：启动文件位置、JSONC 语法、优先级、凭据、校验及示例。
 - [启动配置参考](docs/configuration-reference.zh-CN.md)：各字段类型、全新状态默认值、别名及持久化设置。
-- [Rust 守护进程指南](rust/README.md)：原生 crate 构建、Hub 与一次性 CLI。
 
 ### 使用已运行的节点
 
 - [守护进程日常使用](docs/rustle-sync-usage.zh-CN.md)：创建和加入共享、选择性下载、恢复文件并验证同步。
-- [高级共享](docs/rustle-sync-usage.zh-CN.md#高级共享)：邀请、审批和逐成员授权。
 - [Hub 指南](docs/rustle-sync-hub.zh-CN.md)：自建 Tracker、中继、DHT 引导和分享链接落地页。
 
 ### 自动化

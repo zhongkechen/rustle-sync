@@ -83,12 +83,10 @@ Start here to find the guide for installing, configuring, or using Rustle Sync. 
 - [Installation and deployment](docs/installation.md): install a published build, start a daemon, and run it as a service or container.
 - [Configuration guide](docs/configuration.md): startup file locations, JSONC syntax, precedence, secrets, validation, and examples.
 - [Startup configuration reference](docs/configuration-reference.md): per-key types, fresh-state defaults, aliases, and persisted settings.
-- [Rust daemon guide](rust/README.md): native crate build, Hub, and one-shot CLI.
 
 ### Use a running node
 
 - [Use a running node](docs/rustle-sync-usage.md): create and join shares, download selectively, restore files, and verify sync.
-- [Advanced sharing](docs/rustle-sync-usage.md#advanced-sharing): invitations, approvals, and per-member permissions.
 - [Hub guide](docs/rustle-sync-hub.md): self-host Tracker, Relay, DHT bootstrap, and the share-link landing page.
 
 ### Automate
