@@ -112,7 +112,7 @@ To build from a development checkout rather than use a release, see [Development
 
 ### Container images
 
-See [Quick Start — Docker](../README.md#docker-linux-amd64--arm64) for the ready-to-run `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1` (recommended) and `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` container commands. The default Web UI has no password, matching the macOS app. For a restartable Compose deployment, see [Docker Compose](#docker-compose).
+See [Quick Start — Install](../README.md#install) for the ready-to-run `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1` (recommended) and `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` container commands. The default Web UI has no password, matching the macOS app. For a restartable Compose deployment, see [Docker Compose](#docker-compose).
 
 ## Running Modes
 

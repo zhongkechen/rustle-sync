@@ -40,7 +40,9 @@ New to Rustle Sync? Start from the [documentation index](#more-documentation) to
 
 Stable `v0.6.1` supports Linux (`x86_64` and `aarch64`) and macOS on Apple Silicon (`arm64`). Keep backups before syncing important data and use separate state volumes when testing different implementations.
 
-### Docker (Linux `amd64` / `arm64`)
+### Install
+
+Docker (Linux amd64/arm64):
 
 ```sh
 docker run -d --name rustle-sync \
@@ -49,7 +51,7 @@ docker run -d --name rustle-sync \
   ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1
 ```
 
-### macOS app (Apple Silicon / M-series only)
+macOS (Apple Silicon):
 
 ```sh
 brew install --cask zhongkechen/tap/rustle-sync

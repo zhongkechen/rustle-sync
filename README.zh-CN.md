@@ -40,7 +40,9 @@ Rustle Sync 是一个完全开源的点对点（P2P）文件同步工具。它�
 
 稳定版 `v0.6.1` 支持 Linux（`x86_64` 与 `aarch64`）及 Apple Silicon macOS（`arm64`）。同步重要数据前请先备份；在不同实现之间测试切换时请使用独立状态卷。
 
-### Docker（Linux `amd64` / `arm64`）
+### 安装
+
+Docker（Linux amd64/arm64）：
 
 ```sh
 docker run -d --name rustle-sync \
@@ -49,7 +51,7 @@ docker run -d --name rustle-sync \
   ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1
 ```
 
-### macOS 应用（仅支持 M 系列处理器）
+macOS（Apple Silicon）：
 
 ```sh
 brew install --cask zhongkechen/tap/rustle-sync
