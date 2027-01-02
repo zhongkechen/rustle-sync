@@ -87,7 +87,6 @@ open -a "Rustle Sync"
 ### 使用已运行的节点
 
 - [守护进程日常使用](docs/rustle-sync-usage.zh-CN.md)：创建和加入共享、选择性下载、恢复文件并验证同步。
-- [高级共享](docs/rustle-sync-usage.zh-CN.md#高级共享)：邀请、审批和逐成员授权。
 - [Hub 指南](docs/rustle-sync-hub.zh-CN.md)：自建 Tracker、中继、DHT 引导和分享链接落地页。
 
 ### 自动化

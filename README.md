@@ -87,7 +87,6 @@ Start here to find the guide for installing, configuring, or using Rustle Sync. 
 ### Use a running node
 
 - [Use a running node](docs/rustle-sync-usage.md): create and join shares, download selectively, restore files, and verify sync.
-- [Advanced sharing](docs/rustle-sync-usage.md#advanced-sharing): invitations, approvals, and per-member permissions.
 - [Hub guide](docs/rustle-sync-hub.md): self-host Tracker, Relay, DHT bootstrap, and the share-link landing page.
 
 ### Automate
