@@ -6,8 +6,7 @@ Part of the [documentation index](../README.md#more-documentation). The command 
 shared between the Rust and Python 0.6.1 executables. Rust also exposes a
 `help` subcommand at the top level and under `cli`; `--help` works in both.
 See [installation](installation.md#choose-an-installation), the
-[configuration guide](configuration.md), the
-[startup configuration reference](configuration-reference.md) and
+[configuration guide](configuration.md) and
 [one-shot usage guide](../python/docs/cli.md) for practical context.
 An option shown under `cli` goes before the operation (for example `list`);
 operation flags follow that operation. The examples are for disposable tests
@@ -30,7 +29,7 @@ rustle-sync cli resume --help
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `--config FILE` | — | Read startup JSON/JSONC; see the [configuration guide](configuration.md) and [field reference](configuration-reference.md). |
+| `--config FILE` | — | Read startup JSON/JSONC; see the [configuration guide](configuration.md). |
 | `--storage DIR` | .rustle-sync | Persistent state volume, one running node per directory. Overrides JSON storage_path. |
 | `--listen HOST:PORT` | 0.0.0.0:0 | Peer TCP listener, 0 auto-selects a port. Overrides JSON address and port. |
 | `--http HOST:PORT, --webui.listen HOST:PORT` | 127.0.0.1:8888 | Management HTTP(S) listener, not peer listener. Remote binding requires credentials, except for the official container images. |

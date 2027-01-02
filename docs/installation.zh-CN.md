@@ -2,7 +2,7 @@
 
 [English](installation.md) | 简体中文
 
-本文介绍全部安装渠道，以及如何运行和部署守护进程。最快体验路径（Docker 与 macOS Apple Silicon 的 Homebrew 安装）请参见 [README 快速开始](../README.zh-CN.md#快速开始)。启动 JSON 格式见[配置指南](configuration.zh-CN.md)和[启动配置参考](configuration-reference.zh-CN.md)。
+本文介绍全部安装渠道，以及如何运行和部署守护进程。最快体验路径（Docker 与 macOS Apple Silicon 的 Homebrew 安装）请参见 [README 快速开始](../README.zh-CN.md#快速开始)。启动 JSON 格式见[配置指南](configuration.zh-CN.md)。
 
 从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 选择已发布的版本，各安装渠道应使用相同的发布版本。以下命令以 `v0.6.1` 为例，请替换为实际发布的版本，并仅使用该版本已提供的安装包和镜像。
 
@@ -216,7 +216,7 @@ docker compose up -d
 
 ## 启动配置
 
-文件位置、JSONC 语法、优先级、凭据、重载行为及带注释示例见[配置指南](configuration.zh-CN.md)。全部启动字段、类型、全新状态默认值及持久化设置请参见[配置参考](configuration-reference.zh-CN.md)。
+文件位置、JSONC 语法、优先级、凭据、重载行为、带注释示例，以及全部启动字段、类型、全新状态默认值和持久化设置，见[配置指南](configuration.zh-CN.md)。
 
 使用 `rustle-sync serve --config /path/to/config.json` 加载配置文件。启动配置文件支持 JSONC 注释（`//` 和 `/* ... */`）。如需生成带注释的配置模板，或在启动前校验配置并输出去掉注释的标准 JSON，可运行：
 

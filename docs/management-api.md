@@ -130,14 +130,14 @@ assert that a remote peer has received the files.
 | --- | --- |
 | GET `/client` | Version, peer identity, global pause and link configuration |
 | PATCH `/client` | `{"paused":true}` or false; global pause is independent of per-share pause |
-| GET / PATCH `/client/settings` | Read or change supported persisted runtime settings; see [runtime limits and schedules](configuration-reference.md#runtime-limits-and-weekly-schedule) |
+| GET / PATCH `/client/settings` | Read or change supported persisted runtime settings; see [runtime limits and schedules](configuration.md#runtime-limits-and-weekly-schedule) |
 | POST `/client/suggestedfolderpath` | Suggest a free path within the configured directory root from `foldername`; does not create the share |
 | POST `/client/shutdown` | Request a clean stop of this daemon; do not use for a health probe |
 
 In settings, `listeningport` is the actual TCP peer port; `udp_port` is
 the uTP port (zero if inactive). `dht_port` is the DHT listening port when
 active. A firewall rule for the management port does not make a peer
-reachable. Use [startup configuration](configuration-reference.md) to
+reachable. Use [startup configuration](configuration.md) to
 change startup-only settings; not all JSON options can be patched live.
 
 The Rust daemon also exposes `GET/PATCH /client/schedule` on the modern REST

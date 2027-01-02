@@ -109,13 +109,13 @@ SSL context（如果使用私有 CA，可采用
 | --- | --- |
 | GET `/client` | 版本、对端身份、全局暂停及链接配置 |
 | PATCH `/client` | `{"paused":true}` 或 false；全局暂停独立于单个共享暂停 |
-| GET / PATCH `/client/settings` | 读取或修改支持的持久运行时设置；参见[运行时限速与每周计划](configuration-reference.zh-CN.md) |
+| GET / PATCH `/client/settings` | 读取或修改支持的持久运行时设置；参见[运行时限速与每周计划](configuration.zh-CN.md#运行时限速与每周计划) |
 | POST `/client/suggestedfolderpath` | 根据 `foldername` 在目录根范围中建议空闲路径；不创建共享 |
 | POST `/client/shutdown` | 请求此守护进程正常停止，不可用于健康检查 |
 
 设置中的 `listeningport` 是实际 TCP 对端端口，`udp_port` 是 uTP 端口
 （未启用则为 0），`dht_port` 是启用时的 DHT 监听端口。放行管理端口不能让对端可达。
-仅启动时生效的配置请通过[启动配置参考](configuration-reference.zh-CN.md)修改；
+仅启动时生效的配置请通过[配置指南](configuration.zh-CN.md)修改；
 并非所有 JSON 配置都能实时更新。
 
 Rust 实现还在现代 REST 接口提供 `GET/PATCH /client/schedule`。

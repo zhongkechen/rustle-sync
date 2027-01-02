@@ -2,7 +2,7 @@
 
 [English](cli-reference.md) | 简体中文
 
-本文属于[文档目录](../README.zh-CN.md#更多详细文档)。下列命令格式在 Rust 与 Python 0.6.1 程序中共用。Rust 还在顶层和 `cli` 下提供 `help` 子命令；`--help` 在两端均可用。具体场景参阅[安装](installation.zh-CN.md#选择安装方式)、[配置指南](configuration.zh-CN.md)、[启动配置参考](configuration-reference.zh-CN.md)和[一次性命令指南](../python/docs/cli.zh-CN.md)。
+本文属于[文档目录](../README.zh-CN.md#更多详细文档)。下列命令格式在 Rust 与 Python 0.6.1 程序中共用。Rust 还在顶层和 `cli` 下提供 `help` 子命令；`--help` 在两端均可用。具体场景参阅[安装](installation.zh-CN.md#选择安装方式)、[配置指南](configuration.zh-CN.md)和[一次性命令指南](../python/docs/cli.zh-CN.md)。
 `cli` 下的选项应放在操作（如 `list`）之前，各操作选项放在相应操作之后。以下示例使用可丢弃测试数据和保留文档地址，而非真实生产数据。
 
 ```sh
@@ -22,7 +22,7 @@ rustle-sync cli resume --help
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `--config FILE` | — | 读取启动 JSON/JSONC，见[配置指南](configuration.zh-CN.md)和[字段参考](configuration-reference.zh-CN.md)。 |
+| `--config FILE` | — | 读取启动 JSON/JSONC，见[配置指南](configuration.zh-CN.md)。 |
 | `--storage DIR` | .rustle-sync | 持久状态卷，每目录仅一个运行节点；覆盖 JSON storage_path。 |
 | `--listen HOST:PORT` | 0.0.0.0:0 | 对端 TCP 监听，0 自动选择端口；覆盖 JSON 地址及端口。 |
 | `--http HOST:PORT, --webui.listen HOST:PORT` | 127.0.0.1:8888 | 管理 HTTP(S) 监听，不是对等监听；远程绑定需要凭据。官方容器镜像除外。 |
