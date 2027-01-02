@@ -44,7 +44,7 @@ class BytePathTransferTests(DaemonTestCase):
     def test_non_utf8_filename_target_sends_and_deletes(self):
         self.check_byte_path_transfer(target_sends=True)
 
-    @requires_version("v2", feature="metadata", platforms=("linux",))
+    @requires_version("rustle", feature="metadata", platforms=("linux",))
     def test_non_utf8_filename_target_receives_deletion(self):
         self.check_byte_path_transfer(target_sends=False)
 
