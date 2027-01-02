@@ -49,7 +49,7 @@ docker run -d --name rustle-sync \
   --network host \
   -v rustle-sync-data:/data \
   ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1 \
-  serve --config /config/rustle-sync.json --storage /data \
+  serve --storage /data \
     --listen 0.0.0.0:36481 --http 127.0.0.1:8888
 ```
 

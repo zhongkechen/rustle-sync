@@ -150,7 +150,7 @@ For long-running service deployment, the archive includes a [reference unit](../
 
 ## Docker Compose
 
-Save the following as `compose.yaml` in a dedicated deployment directory. It uses the published Rust `v0.6.1` image. Do not use `v0.6.0`: that tag's Linux `arm64` Rust image was published incorrectly. The image already runs as UID/GID `10001` and stores state in `/data`. The default image command starts `serve --config /config/rustle-sync.json --storage /data --listen 0.0.0.0:36481 --http 0.0.0.0:8888`. This example uses host networking so LAN discovery works. Host networking ignores Compose port publishing, so the command binds management to `127.0.0.1:8888`. The default Web UI has no password, matching the macOS app. Host networking is fully supported on Linux only; Docker Desktop on macOS and Windows uses a different network model. The image defines no `HEALTHCHECK` and ships no HTTP client such as `curl`.
+Save the following as `compose.yaml` in a dedicated deployment directory. It uses the published Rust `v0.6.1` image. Do not use `v0.6.0`: that tag's Linux `arm64` Rust image was published incorrectly. The image already runs as UID/GID `10001` and stores state in `/data`. The published `v0.6.1` image command starts `serve --config /config/rustle-sync.json --storage /data --listen 0.0.0.0:36481 --http 0.0.0.0:8888`, but that tag does not contain `/config/rustle-sync.json`, so the daemon exits. This example omits `--config`. It uses host networking so LAN discovery works. Host networking ignores Compose port publishing, so the command binds management to `127.0.0.1:8888`. The default Web UI has no password, matching the macOS app. Host networking is fully supported on Linux only; Docker Desktop on macOS and Windows uses a different network model. The image defines no `HEALTHCHECK` and ships no HTTP client such as `curl`.
 
 ```yaml
 name: rustle-sync
@@ -164,8 +164,6 @@ services:
     network_mode: host
     command:
       - serve
-      - --config
-      - /config/rustle-sync.json
       - --storage
       - /data
       - --listen
