@@ -112,7 +112,7 @@ rustle-sync --version
 
 ### 容器镜像
 
-可直接使用的 `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1`（推荐）与 `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` 启动命令请参见 [README 快速开始 — 安装](../README.zh-CN.md#安装)。Web UI 默认无密码，与 macOS 应用一致。可重启的 Compose 部署见 [Docker Compose](#docker-compose)。
+可直接使用的 `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1`（推荐）与 `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` 启动命令请参见 [README 快速开始 — 安装](../README.zh-CN.md#安装)。这些命令使用主机网络，以便局域网发现正常工作，并传入 `--http 127.0.0.1:8888`，让默认无密码的 Web UI 只在本机可访问。主机网络仅在 Linux 上得到完整支持；Docker Desktop 在 macOS 和 Windows 上的网络模型不同。镜像的默认启动命令仍在 `0.0.0.0:8888` 监听，以便在桥接网络上由 Docker 发布该端口。可重启的 Compose 部署见 [Docker Compose](#docker-compose)。
 
 ## 运行模式
 
@@ -150,7 +150,7 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 
 ## Docker Compose
 
-把下面的内容保存为专用部署目录中的 `compose.yaml`。示例使用已发布的 Rust `v0.6.1` 镜像。不要使用 `v0.6.0`：该标签的 Linux `arm64` Rust 镜像发布有误。镜像以 UID/GID `10001` 运行，状态目录为 `/data`，启动命令为 `serve --config /config/rustle-sync.json --storage /data --listen 0.0.0.0:36481 --http 0.0.0.0:8888`。管理端口在容器内监听全部接口，以便 Docker 发布；宿主机发布应保持在回环地址。Web UI 默认无密码，与 macOS 应用一致。镜像未定义 `HEALTHCHECK`，也不包含 `curl` 一类 HTTP 客户端。
+把下面的内容保存为专用部署目录中的 `compose.yaml`。示例使用已发布的 Rust `v0.6.1` 镜像。不要使用 `v0.6.0`：该标签的 Linux `arm64` Rust 镜像发布有误。镜像以 UID/GID `10001` 运行，状态目录为 `/data`。镜像默认启动命令为 `serve --config /config/rustle-sync.json --storage /data --listen 0.0.0.0:36481 --http 0.0.0.0:8888`。本示例使用主机网络，以便局域网发现正常工作。主机网络会忽略 Compose 端口发布，因此命令把管理接口绑定到 `127.0.0.1:8888`。Web UI 默认无密码，与 macOS 应用一致。主机网络仅在 Linux 上得到完整支持；Docker Desktop 在 macOS 和 Windows 上的网络模型不同。镜像未定义 `HEALTHCHECK`，也不包含 `curl` 一类 HTTP 客户端。
 
 ```yaml
 name: rustle-sync
@@ -161,10 +161,17 @@ services:
     container_name: rustle-sync
     restart: unless-stopped
     user: "10001:10001"
-    ports:
-      - "127.0.0.1:8888:8888"
-      - "36481:36481/tcp"
-      - "36481:36481/udp"
+    network_mode: host
+    command:
+      - serve
+      - --config
+      - /config/rustle-sync.json
+      - --storage
+      - /data
+      - --listen
+      - 0.0.0.0:36481
+      - --http
+      - 127.0.0.1:8888
     volumes:
       - rustle-sync-data:/data
       - ./shares:/shares
@@ -181,13 +188,13 @@ sudo chown 10001:10001 shares
 docker compose up -d
 ```
 
-打开 <http://127.0.0.1:8888/gui/>。Web UI 默认无密码。`8888` 是管理端口，`36481` 是对端同步端口。在 Web UI 中添加共享时填写**容器内**路径，例如 `/shares/photos`。若改用 Python 镜像，把镜像改为 `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1`，并使用独立状态卷。远程管理时保持回环发布，并使用 `ssh -N -L 8888:127.0.0.1:8888 user@node.example.com`。若把 Web UI 发布到本机或可信网络之外，请在挂载的配置中设置密码，例如 `"webui":{"login":"admin","password":"replace-with-a-private-password"}`。
+打开 <http://127.0.0.1:8888/gui/>。Web UI 默认无密码。`8888` 是管理端口，`36481` 是对端同步端口。在 Web UI 中添加共享时填写**容器内**路径，例如 `/shares/photos`。若改用 Python 镜像，把镜像改为 `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1`，并使用独立状态卷。远程管理时保持回环绑定，并使用 `ssh -N -L 8888:127.0.0.1:8888 user@node.example.com`。若把 Web UI 暴露到本机或可信网络之外，请在挂载的配置中设置密码，例如 `"webui":{"login":"admin","password":"replace-with-a-private-password"}`。
 
-新建命名卷会继承镜像中 `/data` 的所有权。若改用宿主机目录保存状态，请对该目录执行 `sudo chown -R 10001:10001`。守护进程还会绑定 UDP `3838` 做局域网发现。Docker 桥接网络通常无法可靠转发这些局域网报文；请使用已知同步地址或主机网络。主机网络会停用 Compose 端口发布，因此如使用它，需把命令改为 `--http 127.0.0.1:8888`。
+新建命名卷会继承镜像中 `/data` 的所有权。若改用宿主机目录保存状态，请对该目录执行 `sudo chown -R 10001:10001`。守护进程还会绑定 UDP `3838` 做局域网发现。主机网络可以让这些局域网报文到达守护进程。若改用桥接网络，请发布 `127.0.0.1:8888:8888` 和对端端口，并保留默认的 `--http 0.0.0.0:8888`，以便 Docker 转发管理端口。
 
 用 `docker compose logs -f daemon` 查看日志。排查连接时可在服务命令中加上 `--verbose`。升级前先停止服务，备份配置、状态卷和共享目录，修改镜像标签后再执行 `docker compose pull` 与 `docker compose up -d`。不要假定可以直接降级。复制 `/data` 前先停止守护进程；默认卷名是 `rustle-sync_rustle-sync-data`。状态副本可能包含可读取的密钥，见[威胁模型](threat-model.zh-CN.md)。
 
-若界面无法打开，确认 `docker compose ps` 显示 `8888` 发布在 `127.0.0.1`，并且没有把 `8888` 当成对端端口。若对端一直离线，检查 TCP/UDP `36481`、已知主机和 NAT。若共享报告挂载缺失，恢复原来的绑定挂载。权限错误通常是因为宿主机目录仍属于当前登录账户。参见[创建或加入共享](rustle-sync-usage.zh-CN.md#创建或加入共享)。
+若界面无法打开，确认守护进程正在监听 `127.0.0.1:8888`，并且没有把 `8888` 当成对端端口。若对端一直离线，检查 TCP/UDP `36481`、已知主机和 NAT。若共享报告挂载缺失，恢复原来的绑定挂载。权限错误通常是因为宿主机目录仍属于当前登录账户。参见[创建或加入共享](rustle-sync-usage.zh-CN.md#创建或加入共享)。
 
 ## 启动配置
 

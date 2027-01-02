@@ -46,10 +46,14 @@ Docker（Linux amd64/arm64）：
 
 ```sh
 docker run -d --name rustle-sync \
-  -p 127.0.0.1:8888:8888 -p 36481:36481/tcp -p 36481:36481/udp \
+  --network host \
   -v rustle-sync-data:/data \
-  ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1
+  ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1 \
+  serve --config /config/rustle-sync.json --storage /data \
+    --listen 0.0.0.0:36481 --http 127.0.0.1:8888
 ```
+
+主机网络可以让局域网发现正常工作。该模式下端口发布会被忽略，因此用 `--http 127.0.0.1:8888` 把 Web UI 限制在本机。主机网络仅在 Linux 上得到完整支持；Docker Desktop 在 macOS 和 Windows 上的网络模型不同。
 
 macOS（Apple Silicon）：
 

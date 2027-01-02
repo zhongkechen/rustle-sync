@@ -128,7 +128,7 @@ Tracker and Relay are **off by default** on each share (`folder_defaults.use_tra
 **Protected**
 
 - The management listener defaults to `127.0.0.1:8888`. The peer sync port is separate.
-- Binding management to a non-loopback address requires credentials (`webui.login` with a password, or `webui.api_key`), except for the official container images, which listen on `0.0.0.0:8888` so Docker can publish the port.
+- Binding management to a non-loopback address requires credentials (`webui.login` with a password, or `webui.api_key`), except for the official container images. Their default command listens on `0.0.0.0:8888` so Docker can publish the port. The documented host-network command binds management to `127.0.0.1:8888`.
 - If credentials are configured, authentication is required even from loopback.
 - Management requests with a different `Origin` are rejected.
 - REST tokens minted by `GET /token` last 30 minutes and are not renewed by use.
@@ -141,7 +141,7 @@ Tracker and Relay are **off by default** on each share (`folder_defaults.use_tra
 - `webui.force_https` enables TLS and does not itself provide authentication.
 - Compatible `webui.password_hash` values are a salted SHA-256 digest, not a modern password KDF, and are not a substitute for TLS.
 - Management API responses can contain share keys. Do not paste raw responses into issues.
-- The official container images listen on `0.0.0.0:8888` **inside** the container and have no Web UI password by default. Publish that port only as host loopback, for example `-p 127.0.0.1:8888:8888`. If the Web UI port is exposed beyond localhost or a trusted network, set a password.
+- The official container images have no Web UI password by default. Their default command listens on `0.0.0.0:8888` **inside** the container. The documented host-network command binds management to `127.0.0.1:8888`. If you publish the default listener, publish it only as host loopback, for example `-p 127.0.0.1:8888:8888`. If the Web UI port is exposed beyond localhost or a trusted network, set a password.
 - [ADR 0006](adr/0006-web-ui-form-login.md) proposes a default Web UI login form. Neither daemon implements that proposal yet. Current password configurations use HTTP Basic authentication for the dashboard.
 
 ### Local state and storage
@@ -180,7 +180,7 @@ Do not treat a **Proposed** or **Draft** ADR as shipped behavior.
 ## Deployment hardening
 
 - Bind management to loopback. Do not publish the management port on a public interface.
-- For containers, keep `-p 127.0.0.1:8888:8888` (or an equivalent loopback publish). Persist `/data`. Mount only the directories UID 10001 should read or write. The Compose example in [installation and deployment](installation.md#docker-compose) follows the same rules.
+- For containers, keep management on loopback. The documented host-network command binds `127.0.0.1:8888`. If you publish the default listener instead, use `-p 127.0.0.1:8888:8888` or an equivalent loopback publish. Persist `/data`. Mount only the directories UID 10001 should read or write. The Compose example in [installation and deployment](installation.md#docker-compose) follows the same rules.
 - Give the daemon a dedicated non-root account. Restrict the state directory and configuration file to that account and administrators.
 - Set `directory_root` to the folders this service should manage.
 - Leave Tracker, Relay, public DHT bootstrap, and UPnP off unless you intend to use them. `use_upnp` defaults to `false`.

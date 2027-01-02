@@ -46,10 +46,14 @@ Docker (Linux amd64/arm64):
 
 ```sh
 docker run -d --name rustle-sync \
-  -p 127.0.0.1:8888:8888 -p 36481:36481/tcp -p 36481:36481/udp \
+  --network host \
   -v rustle-sync-data:/data \
-  ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1
+  ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1 \
+  serve --config /config/rustle-sync.json --storage /data \
+    --listen 0.0.0.0:36481 --http 127.0.0.1:8888
 ```
+
+Host networking lets LAN discovery work. Published ports are ignored in that mode, so `--http 127.0.0.1:8888` keeps the Web UI on the local machine. Host networking is fully supported on Linux only; Docker Desktop on macOS and Windows uses a different network model.
 
 macOS (Apple Silicon):
 

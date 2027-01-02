@@ -130,6 +130,15 @@ fn passwordless_non_loopback_management_requires_container_mode() {
 }
 
 #[test]
+fn passwordless_loopback_management_accepts_host_127_0_0_1() {
+    let daemon = Daemon::start(true, "127.0.0.1:0").unwrap();
+    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, daemon.http_port));
+    let folders = daemon.get(local, "127.0.0.1", "/api/v2/folders");
+    assert!(folders.starts_with("HTTP/1.1 200"), "{folders}");
+    assert!(folders.contains("\"folders\""), "{folders}");
+}
+
+#[test]
 fn container_mode_allows_passwordless_management_from_docker_forwarded_clients() {
     let daemon = Daemon::start(true, "0.0.0.0:0").unwrap();
     let remote = SocketAddr::from((local_non_loopback_ipv4(), daemon.http_port));

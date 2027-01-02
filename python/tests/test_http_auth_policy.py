@@ -66,6 +66,7 @@ class HttpAuthPolicyTests(unittest.TestCase):
 
     def test_unauthenticated_access_requires_loopback_client_unless_container(self):
         self.assertTrue(handler({}).basic())
+        self.assertTrue(handler({}, headers={"Host": "127.0.0.1"}).basic())
         self.assertFalse(handler({}, client="172.17.0.1").basic())
         self.assertTrue(handler({}, client="172.17.0.1", container=True).basic())
         self.assertFalse(handler({}, headers={"Host": "192.0.2.10"}, client="172.17.0.1",
